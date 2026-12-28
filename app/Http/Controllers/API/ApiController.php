@@ -237,20 +237,25 @@ class ApiController extends Controller
 
     // Kirim email HTML via Resend API. Fail-soft: kegagalan pihak ketiga tidak
     // menggagalkan alur utama — dicatat di log, ada jalur kirim ulang.
-    private function kirimEmailResend($to, $subjek, $html){
+    // $lampiran: [['filename' => 'x.pdf', 'content' => base64], ...] (opsional).
+    private function kirimEmailResend($to, $subjek, $html, $replyTo = null, $lampiran = [], $cc = []){
         if (!env('RESEND_KEY')) {
             Log::warning('RESEND_KEY belum diisi — email tidak dikirim ke '.$to);
             return false;
         }
         try {
+            $payload = [
+                'from' => env('MAIL_FROM', 'Pohon Asuh <noreply@pohonasuh.io>'),
+                'to' => [$to],
+                'subject' => $subjek,
+                'html' => $html,
+            ];
+            if ($replyTo) $payload['reply_to'] = $replyTo;
+            if (!empty($lampiran)) $payload['attachments'] = $lampiran;
+            if (!empty($cc)) $payload['cc'] = array_values($cc);
             $r = Http::withToken(env('RESEND_KEY'))
-                ->timeout(15)
-                ->post('https://api.resend.com/emails', [
-                    'from' => env('MAIL_FROM', 'Pohon Asuh <noreply@pohonasuh.io>'),
-                    'to' => [$to],
-                    'subject' => $subjek,
-                    'html' => $html,
-                ]);
+                ->timeout(empty($lampiran) ? 15 : 40)
+                ->post('https://api.resend.com/emails', $payload);
             if ($r->failed()) {
                 Log::error('Resend gagal ke '.$to.' : '.$r->status().' '.$r->body());
                 return false;
@@ -319,18 +324,18 @@ class ApiController extends Controller
     // punya 1 juta kombinasi — hash sha256 polos bisa di-brute force offline,
     // maka kode di-salt APP_KEY sebelum dihash; percobaan salah dibatasi 5x
     // (kolom attempts) dan masa berlaku hanya 10 menit.
-    private function buatOtpReset($email){
-        DB::table('email_tokens')->where(['email' => $email, 'jenis' => 'reset'])->delete();
+    private function buatOtpReset($email, $jenis = 'reset'){
+        DB::table('email_tokens')->where(['email' => $email, 'jenis' => $jenis])->delete();
         $kode = str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
         DB::table('email_tokens')->insert([
             'email' => $email,
-            'jenis' => 'reset',
-            'token_hash' => hash('sha256', $email . '|reset|' . $kode . '|' . env('APP_KEY')),
+            'jenis' => $jenis,
+            'token_hash' => hash('sha256', $email . '|' . $jenis . '|' . $kode . '|' . env('APP_KEY')),
             'attempts' => 0,
             'created_at' => now(),
         ]);
         if (app()->environment('local')) {
-            Log::info("otp reset untuk {$email}: {$kode}");
+            Log::info("otp {$jenis} untuk {$email}: {$kode}");
         }
         return $kode;
     }
@@ -1206,6 +1211,7 @@ public function allcertificate(){
         if (!$data) {
             return response()->json(['value' => 404, 'pesan' => 'Data adopsi tidak ditemukan']);
         }
+        $certnumLama = trim((string) $data->certnum);
         $data->nama = $request->input('nama', $data->nama);
         // Nama sertifikat yang sudah dipisah dari nama tagging ikut dikoreksi
         // agar perubahan admin tetap tampil di sertifikat.
@@ -1219,6 +1225,12 @@ public function allcertificate(){
         $data->tgl_adopt = $request->input('tgl_adopt', $data->tgl_adopt);
         $data->tgl_exp = $request->input('tgl_exp', $data->tgl_exp);
         $data->update();
+
+        // Nama diubah tanpa certnum baru → baris yang kini beda penerima
+        // dari baris lain bernomor sama mendapat nomor sendiri.
+        if ($request->has('nama') && trim((string) $data->certnum) === $certnumLama) {
+            $this->pisahkanCertnumBila($data);
+        }
 
         return response()->json(['value' => 200, 'pesan' => 'Data adopsi berhasil diperbarui']);
     }
@@ -1373,18 +1385,34 @@ public function allcertificate(){
       return response()->json($kosong);
     }
     $like='%'.$q.'%';
-    $lim=6;
+    $lim=10;
 
-    $pohon=Pohon::where('idpohon','like',$like)
-      ->orWhere('localname','like',$like)
-      ->orWhere('species','like',$like)
-      ->orWhere('desa','like',$like)
+    // Panel mitra: batasiresults ke data milik mitra yang login.
+    $idmember=(int)$request->input('idmember', 0);
+    $mitraId=0;
+    if ($idmember > 0) {
+      $m=Member::find($idmember);
+      if ($m) $mitraId=(int)($m->mitra_id ?? 0);
+    }
+
+    $pohonQuery=Pohon::query();
+    if ($mitraId > 0) $pohonQuery->where('mitra_id', $mitraId);
+    $pohon=$pohonQuery->where(function($w) use ($like){
+        $w->where('idpohon','like',$like)
+          ->orWhere('localname','like',$like)
+          ->orWhere('species','like',$like)
+          ->orWhere('desa','like',$like);
+      })
       ->orderBy('idpohon')->limit($lim)
-      ->get(['id','idpohon','localname','species','desa','adopted']);
+      ->get(['id','idpohon','localname','species','desa','adopted','mitra_id']);
 
-    $member=Member::where('name','like',$like)
-      ->orWhere('emaile','like',$like)
-      ->orWhere('hp','like',$like)
+    $memberQuery=Member::query();
+    if ($idmember > 0) $memberQuery->where('id', $idmember);
+    $member=$memberQuery->where(function($w) use ($like){
+        $w->where('name','like',$like)
+          ->orWhere('emaile','like',$like)
+          ->orWhere('hp','like',$like);
+      })
       ->orderByDesc('id')->limit($lim)
       ->get(['id','name','emaile','hp','admin','aktif']);
 
@@ -1392,6 +1420,7 @@ public function allcertificate(){
     // groupBy data_adopsi.id + leftJoin + agregat MIN().
     $sertifikat=Dataadopsi::join('member','member.id','=','data_adopsi.pengasuh')
       ->leftJoin('data_pohon','data_pohon.idpohon','=','data_adopsi.idpohon')
+      ->when($mitraId > 0, function($w) use ($mitraId){ $w->where('data_adopsi.mitra_id', $mitraId); })
       ->whereNotNull('data_adopsi.certnum')
       ->where('data_adopsi.certnum','!=','')
       ->where(function($w) use ($like){
@@ -1404,8 +1433,15 @@ public function allcertificate(){
       ->selectRaw('data_adopsi.id, data_adopsi.certnum, member.name as nama, data_adopsi.idpohon, MIN(data_pohon.localname) as localname, data_adopsi.invoice')
       ->get();
 
-    $order=Confirmasi::where('invoice','like',$like)
-      ->orWhere('name','like',$like)
+    $orderQuery=Confirmasi::query();
+    if ($mitraId > 0) {
+      $invoiceMitra=Dataadopsi::where('mitra_id', $mitraId)->pluck('invoice')->filter()->unique()->values()->all();
+      $orderQuery->whereIn('invoice', $invoiceMitra);
+    }
+    $order=$orderQuery->where(function($w) use ($like){
+        $w->where('invoice','like',$like)
+          ->orWhere('name','like',$like);
+      })
       ->orderByDesc('id')->limit($lim)
       ->get(['id','invoice','name','price','confirmation','tanggal']);
 
@@ -1530,6 +1566,17 @@ public function allcertificate(){
     ->selectRaw('data_adopsi.*, MIN(data_pohon.localname) as localname, MIN(data_pohon.foto_pohon) as foto_pohon, MIN(data_pohon.latitude) as latitude, MIN(data_pohon.longitude) as longitude, MIN(data_pohon.diameter) as diameter, MIN(data_pohon.tinggi) as tinggi, MIN(data_pohon.keliling) as keliling')
     ->get();
     if(count($data)>0){
+      // Hindari N+1 query: 6.000 baris × 2 query membuat endpoint ~11 detik.
+      $pengasuhIds = $data->pluck('pengasuh')->filter()->unique()->values()->all();
+      $namaPengasuhMap = Member::whereIn('id', $pengasuhIds)->pluck('name', 'id');
+      $kodePohon = $data->pluck('idpohon')->filter()->unique()->values()->all();
+      $expMap = Dataadopsi::whereIn('idpohon', $kodePohon)
+          ->orderBy('id')
+          ->get(['idpohon', 'tgl_exp'])
+          ->keyBy('idpohon')
+          ->map(function ($r) { return $r->tgl_exp; });
+      $namaPengasuhArr = $namaPengasuhMap->all();
+      $expArr = $expMap->all();
       $items = array();
       foreach ($data as $k) {
         $b['id'] = $k->id;
@@ -2186,7 +2233,9 @@ public function updateduration(Request $request){
     $kodes = trim((string)Desa::where('nama', $desa)->value('kode_cert'));
     if ($kodes !== '') {
       $kode = strtoupper($kodes);
-      if (!preg_match('/^K?LPH/', $kode)) {
+      // Kode yang sudah memuat institusi (mis. HKM-ATM, KPHA-RK) tidak perlu
+      // diawali LPHD — hanya kode pendek seperti HA-GG yang mendapat prefix.
+      if (!preg_match('/^K?LPH/', $kode) && !preg_match('/-/', $kode)) {
         $kode = 'LPHD-'.$kode;
       }
       // muat varchar(20): 3 urut + '/' + kode + '/' + 4 tahun → kode maks 11
@@ -2239,6 +2288,7 @@ public function updateduration(Request $request){
       // dua sertifikat berbeda berbagi nomor.
       $terkunci = DB::statement('SELECT GET_LOCK(?, 5)', ['isi_certnum']);
       try {
+        $idsBaru = [];
         $perGrup = $rows->groupBy(function ($r) {
           return $r->desa.'|'.trim((string)$r->nama).'|'.(int)$r->dur;
         });
@@ -2256,25 +2306,66 @@ public function updateduration(Request $request){
           foreach ($grp as $r) {
             $r->certnum = $certnum;
             $r->save();
+            $idsBaru[] = (int)$r->id;
           }
         }
 
-        // Notifikasi ke akun mitra (jika ada) bahwa sertifikat terbit.
-        $mitraIds = $rows->pluck('mitra_id')->filter()->unique()->values();
-        if ($mitraIds->isNotEmpty()) {
-          foreach (Member::whereIn('mitra_id', $mitraIds)->get() as $m) {
-            try {
-              $pesan = new Pesan();
-              $pesan->idmember = $m->id;
-              $pesan->pesan = 'Sertifikat untuk pesanan Anda telah terbit. Anda dapat mengunduh & membagikannya dari portal mitra.';
-              $pesan->pesan_en = 'Your order certificates have been issued. Download and share them from the mitra portal.';
-              $pesan->link = '/mitra/sertifikat';
-              $pesan->status = 'noread';
-              $pesan->save();
-              $this->kirimPush($m->id, 'Sertifikat Terbit', 'Sertifikat Anda telah terbit.');
-            } catch (\Throwable $e) {
-              Log::error('notifikasi isiCertnum-mitra gagal: '.$e->getMessage());
+        // Notifikasi hanya untuk nomor yang BARU diterbitkan (idempoten).
+        if (!empty($idsBaru)) {
+          $rowsBaru = $rows->whereIn('id', $idsBaru);
+
+          // Notifikasi bysystem ke akun mitra (jika ada).
+          $mitraIds = $rowsBaru->pluck('mitra_id')->filter()->unique()->values();
+          if ($mitraIds->isNotEmpty()) {
+            foreach (Member::whereIn('mitra_id', $mitraIds)->get() as $m) {
+              try {
+                $pesan = new Pesan();
+                $pesan->idmember = $m->id;
+                $pesan->pesan = 'Sertifikat untuk pesanan Anda telah terbit. Anda dapat mengunduh & membagikannya dari portal mitra.';
+                $pesan->pesan_en = 'Your order certificates have been issued. Download and share them from the mitra portal.';
+                $pesan->link = '/mitra/sertifikat';
+                $pesan->status = 'noread';
+                $pesan->save();
+                $this->kirimPush($m->id, 'Sertifikat Terbit', 'Sertifikat Anda telah terbit.');
+              } catch (\Throwable $e) {
+                Log::error('notifikasi isiCertnum-mitra gagal: '.$e->getMessage());
+              }
             }
+          }
+
+          // Notifikasi email ke pengadopsi (dan akun mitra).
+          try {
+            $penerima = [];
+            // Order mitra tidak mengirim email otomatis ke pengadopsi —
+            // mitra mengirim sendiri lewat menu Kirim Sertifikat dengan pesan kustom.
+            $adopsiMitra = $rowsBaru->contains(function ($r) {
+              return !empty($r->mitra_id) || !empty($r->program_id);
+            });
+            if (!$adopsiMitra) {
+              $pengasuhIds = $rowsBaru->pluck('pengasuh')->filter()->unique()->values();
+              foreach (Member::whereIn('id', $pengasuhIds)->get() as $m) {
+                $penerima[(int)$m->id] = $m;
+              }
+            }
+            foreach (Member::whereIn('mitra_id', $mitraIds)->get() as $m) {
+              $penerima[(int)$m->id] = $m;
+            }
+            foreach ($penerima as $m) {
+              if (empty($m->emaile) || !filter_var($m->emaile, FILTER_VALIDATE_EMAIL)) continue;
+              $barisSaya = $rowsBaru->firstWhere('pengasuh', $m->id);
+              $certnumEmail = (string)($barisSaya->certnum ?? $rowsBaru->first()->certnum ?? '');
+              $link = rtrim((string)env('WEB_URL', 'https://pohonasuh.io'), '/') . '/sertifikat/' . str_replace('%2F', '/', rawurlencode($certnumEmail));
+              $html = $this->templateEmail(
+                'Sertifikat Anda Telah Terbit',
+                'Halo '.htmlspecialchars((string)$m->name, ENT_QUOTES, 'UTF-8').', sertifikat adopsi pohon Anda sudah terbit. Silakan lihat dan unduh sertifikat Anda melalui tombol berikut.',
+                'Lihat Sertifikat',
+                $link,
+                'Jika Anda tidak merasa melakukan adopsi, abaikan email ini.'
+              );
+              $this->kirimEmailResend($m->emaile, 'Sertifikat Anda Telah Terbit — Pohon Asuh', $html);
+            }
+          } catch (\Throwable $e) {
+            Log::error('email sertifikat terbit gagal: '.$e->getMessage());
           }
         }
       } finally {
@@ -3277,6 +3368,24 @@ public function confirmasipembayaran(Request $request){
         $data1->status="noread";
         $data1->save();
         $this->kirimPush($data->pengasuh, 'Tagging Selesai', 'Pohon anda telah selesai tagging');
+
+        // Email ke pengadopsi saat tagging pohon selesai.
+        try {
+          $penerima = Member::find($data->pengasuh);
+          if ($penerima && !empty($penerima->emaile) && filter_var($penerima->emaile, FILTER_VALIDATE_EMAIL)) {
+            $linkTagging = rtrim((string)env('WEB_URL', 'https://pohonasuh.io'), '/') . $data1->link;
+            $html = $this->templateEmail(
+              'Tagging Pohon Selesai',
+              'Halo '.htmlspecialchars((string)$penerima->name, ENT_QUOTES, 'UTF-8').', tagging untuk pohon dengan kode '.htmlspecialchars((string)$idpohon, ENT_QUOTES, 'UTF-8').' sudah selesai. Sertifikat Anda dapat dilihat dan diunduh melalui tombol berikut.',
+              'Lihat Sertifikat',
+              $linkTagging,
+              'Jika Anda tidak merasa melakukan adopsi, abaikan email ini.'
+            );
+            $this->kirimEmailResend($penerima->emaile, 'Tagging Pohon Selesai — Pohon Asuh', $html);
+          }
+        } catch (\Throwable $e) {
+          Log::error('email tagging selesai gagal: '.$e->getMessage());
+        }
     
     
   
@@ -4413,19 +4522,20 @@ public function confirmasipembayaran(Request $request){
         $b['longitude']=$k->longitude;
         $b['foto'] = ($k->foto !== null && $k->foto !== '')
           ? $k->foto
-          : ($fotos[$k->nama] ?? null);
+          : ($fotos[$k->nama] ?? $fotos[$k->label] ?? null);
         // Kolom asli desa.foto — membedakan foto kustom vs fallback foto pohon.
         $b['foto_raw'] = $k->foto;
         $b['hutan_desa']=$k->hutan_desa;
 
-        $c = $counts->get($k->nama);
+        $kunciAlternatif = strtolower(preg_replace('/[^A-Za-z0-9]/', '', (string)$k->nama));
+        $c = $counts->get($k->nama) ?: $counts->get($k->label) ?: $counts->get($kunciAlternatif);
         $b['adopted']=$c ? (int)$c->j_adopted : 0;
 
         $b['available']=$c ? (int)$c->j_available : 0;
 
         $b['total']=$c ? (int)$c->j_total : 0;
 
-        $dn = $donasi->get($k->nama);
+        $dn = $donasi->get($k->nama) ?: $donasi->get($k->label) ?: $donasi->get($kunciAlternatif);
         $b['donasi'] = $dn ? (int)$dn->j_total : 0;
         $b['donasi_tahun'] = $dn ? (int)$dn->j_tahun : 0;
 
@@ -4435,6 +4545,7 @@ public function confirmasipembayaran(Request $request){
         $b['admin_desa']=$admins[$k->admin_desa] ?? "-";
         $b['admin_desa_id']=$k->admin_desa ? (int) $k->admin_desa : null;
         $b['label']=$k->label;
+        $b['slug']=$k->label ?: $kunciAlternatif;
         $b['kode_cert']=$k->kode_cert;
         $b['kode_pohon']=$k->kode_pohon;
         $b['skema']=$k->skema;
@@ -4618,10 +4729,12 @@ public function confirmasipembayaran(Request $request){
 
       // first() dulu = baris data_adopsi ber-id terkecil per idpohon.
       $expMap = [];
+      $adopsiCount = [];
       foreach (Dataadopsi::whereIn('idpohon', $data->pluck('idpohon')->unique())->orderBy('id')->get() as $row) {
         if (!array_key_exists($row->idpohon, $expMap)) {
           $expMap[$row->idpohon] = $row->tgl_exp;
         }
+        $adopsiCount[$row->idpohon] = ($adopsiCount[$row->idpohon] ?? 0) + 1;
       }
 
       $items = array();
@@ -4678,6 +4791,7 @@ public function confirmasipembayaran(Request $request){
         $b['tgl_adopt'] = $k->tgl_adopt;
         $b['highlight'] = $k->highlight;
         $b['tgl_exp'] = array_key_exists($k->idpohon, $expMap) ? $expMap[$k->idpohon] : "-";
+        $b['jml_adopsi'] = $adopsiCount[$k->idpohon] ?? 0;
        
                 
         array_push($items, $b);
@@ -4720,7 +4834,10 @@ public function confirmasipembayaran(Request $request){
         $b['id'] = $k->id;
         $b['judul'] = $k->judul;
         $b['deskripsi'] = $k->deskripsi;
-        $b['gambar'] = 'https://rest.pohonasuh.org/assets/' .$k->gambar;
+        $b['gambar'] = 'https://rest.pohonasuh.io/assets/' .$k->gambar;
+        $b['button_label'] = $k->button_label;
+        $b['button_url'] = $k->button_url;
+        $b['button_aktif'] = (int)$k->button_aktif;
 
         array_push($items, $b);
 
@@ -4764,6 +4881,15 @@ public function confirmasipembayaran(Request $request){
     $this->kedaluwarsaPembayaran();
     $data=Pohon::where([['highlight',1],['adopted','available']])->get();
     if(count($data)>0){
+      // Peta nama pengasuh & tgl_exp (sama dgn endpoint daftar pohon lain) —
+      // dulu tidak dibuat sehingga endpoint ini error 500.
+      $pengasuhIds = $data->pluck('pengasuh')->filter()->unique()->values()->all();
+      $namaPengasuhArr = \App\Models\Member::whereIn('id', $pengasuhIds)->pluck('name', 'id')->all();
+      $kodePohon = $data->pluck('idpohon')->filter()->unique()->values()->all();
+      $expArr = \App\Models\Dataadopsi::whereIn('idpohon', $kodePohon)
+          ->get(['idpohon', 'tgl_exp'])
+          ->keyBy('idpohon')
+          ->map(function ($r) { return $r->tgl_exp; })->all();
       $items = array();
       foreach ($data as $k) {
         $b['id'] = $k->id;
@@ -4805,14 +4931,9 @@ public function confirmasipembayaran(Request $request){
         $b['dur'] = $k->dur;
         $b['methode'] = $k->methode;
         
-          $caripengasuh=Member::where("id",$k->pengasuh)->first();
-        if($caripengasuh){
-            $namapengasuh=$caripengasuh->name;
-        }else{
-            $namapengasuh="-";
-        }
-        
-        $b['pengasuh'] = $namapengasuh;
+          $b['pengasuh'] = array_key_exists($k->pengasuh, $namaPengasuhArr)
+            ? $namaPengasuhArr[$k->pengasuh]
+            : '-';
         $b['gfrom'] = $k->gfrom;
         $b['nama'] = $k->nama;
         $b['catatan'] = $k->catatan;
@@ -4825,15 +4946,9 @@ public function confirmasipembayaran(Request $request){
         $b['foto_pohon'] = $k->foto_pohon;
         $b['tgl_adopt'] = $k->tgl_adopt;
         $b['highlight'] = $k->highlight;
-           $cariexp=Dataadopsi::where("idpohon",$k->idpohon)->first();
-        if($cariexp){
-            $exp=$cariexp->tgl_exp;
-        }else{
-            $exp="-";
-        }
-        
-        
-        $b['tgl_exp'] = $exp;
+         $b['tgl_exp'] = array_key_exists($k->idpohon, $expArr)
+            ? ($expArr[$k->idpohon] ?: '-')
+            : '-';
        
                 
         array_push($items, $b);
@@ -4857,7 +4972,11 @@ public function confirmasipembayaran(Request $request){
     $keyword = $request->input('keyword', '');
 
     // Query dengan kondisi highlight, adopted, dan pencarian desa
-    $data = Pohon::where('highlight', 2)
+    // Katalog "All Trees": pohon unggulan (1) dan katalog biasa (2) tampil.
+    // Query builder menghindari hidrasi Eloquent untuk ~6.000 baris —
+    // response turun dari ~13 detik menjadi <1 detik.
+    $data = DB::table('data_pohon')
+                 ->whereIn('highlight', [1, 2])
                  ->where('adopted', 'available')
                  ->when($keyword, function ($query, $keyword) {
                      return $query->where('desa', 'like', '%' . $keyword . '%');
@@ -4958,7 +5077,9 @@ public function confirmasipembayaran(Request $request){
       $keyword = $request->input('keyword', '');
 
     // Query dengan kondisi highlight, adopted, dan pencarian desa
-    $data = Pohon::where('highlight', 2)
+    // Query builder + preload: hindari N+1 query pada ~6.000 baris.
+    $data = DB::table('data_pohon')
+                 ->whereIn('highlight', [1, 2])
                  ->where('adopted', 'available')
                  ->when($keyword, function ($query, $keyword) {
                      return $query->where('desa', 'like', '%' . $keyword . '%');
@@ -4968,6 +5089,14 @@ public function confirmasipembayaran(Request $request){
 
 
     if(count($data)>0){
+      $pengasuhIds = $data->pluck('pengasuh')->filter()->unique()->values()->all();
+      $namaPengasuhArr = \App\Models\Member::whereIn('id', $pengasuhIds)->pluck('name', 'id')->all();
+      $kodePohon = $data->pluck('idpohon')->filter()->unique()->values()->all();
+      $adopsiRows = \App\Models\Dataadopsi::whereIn('idpohon', $kodePohon)
+          ->get(['idpohon', 'tgl_exp']);
+      $adopsiCount = $adopsiRows->countBy('idpohon')->all();
+      $expArr = $adopsiRows->keyBy('idpohon')
+          ->map(function ($r) { return $r->tgl_exp; })->all();
       $items = array();
       foreach ($data as $k) {
         $b['id'] = $k->id;
@@ -5009,14 +5138,9 @@ public function confirmasipembayaran(Request $request){
         $b['dur'] = $k->dur;
         $b['methode'] = $k->methode;
         
-        $caripengasuh=Member::where("id",$k->pengasuh)->first();
-        if($caripengasuh){
-            $namapengasuh=$caripengasuh->name;
-        }else{
-            $namapengasuh="-";
-        }
-        
-        $b['pengasuh'] = $namapengasuh;
+        $b['pengasuh'] = array_key_exists($k->pengasuh, $namaPengasuhArr)
+            ? $namaPengasuhArr[$k->pengasuh]
+            : '-';
         $b['gfrom'] = $k->gfrom;
         $b['nama'] = $k->nama;
         $b['catatan'] = $k->catatan;
@@ -5029,15 +5153,10 @@ public function confirmasipembayaran(Request $request){
         $b['foto_pohon'] = $k->foto_pohon;
         $b['tgl_adopt'] = $k->tgl_adopt;
         $b['highlight'] = $k->highlight;
-          $cariexp=Dataadopsi::where("idpohon",$k->idpohon)->first();
-        if($cariexp){
-            $exp=$cariexp->tgl_exp;
-        }else{
-            $exp="-";
-        }
-        
-        
-        $b['tgl_exp'] = $exp;
+        $b['tgl_exp'] = array_key_exists($k->idpohon, $expArr)
+            ? ($expArr[$k->idpohon] ?: '-')
+            : '-';
+        $b['jml_adopsi'] = $adopsiCount[$k->idpohon] ?? 0;
                 
         array_push($items, $b);
       }
@@ -5053,10 +5172,33 @@ public function confirmasipembayaran(Request $request){
   public function pohonbydesa(Request $request){
     $this->bukaBekuKedaluwarsa();
       $desa=$request->desa;
-      
-    $data=Pohon::where([['adopted','available'],['desa',$desa]])->get();
+
+    // Data lama menyimpan desa dalam beberapa bentuk: nama lengkap
+    // ("Rantau Kermas"), label tanpa spasi ("rantaukermas"), atau id_desa.
+    // Terima ketiganya supaya filter lokasi tetap bekerja setelah migrasi.
+    $values=array_filter(array_unique([$desa]));
+    $info=Desa::where('nama', $desa)->orWhere('label', $desa)->first();
+    if ($info) {
+      $values[]=$info->nama;
+      $values[]=$info->label;
+      $values[]=strtolower(preg_replace('/[^A-Za-z0-9]/', '', (string)$info->nama));
+    }
+    $data=Pohon::where('adopted','available')
+      ->where(function($q) use ($values, $info) {
+        $q->whereIn('desa', array_values($values));
+        if ($info) $q->orWhere('iddesa', $info->id);
+      })
+      ->get();
   //  $data=Pohon::all();
     if(count($data)>0){
+      $pengasuhIds = $data->pluck('pengasuh')->filter()->unique()->values()->all();
+      $namaPengasuhArr = \App\Models\Member::whereIn('id', $pengasuhIds)->pluck('name', 'id')->all();
+      $kodePohon = $data->pluck('idpohon')->filter()->unique()->values()->all();
+      $adopsiRows = \App\Models\Dataadopsi::whereIn('idpohon', $kodePohon)
+          ->get(['idpohon', 'tgl_exp']);
+      $adopsiCount = $adopsiRows->countBy('idpohon')->all();
+      $expArr = $adopsiRows->keyBy('idpohon')
+          ->map(function ($r) { return $r->tgl_exp; })->all();
       $items = array();
       foreach ($data as $k) {
         $b['id'] = $k->id;
@@ -5098,14 +5240,9 @@ public function confirmasipembayaran(Request $request){
         $b['dur'] = $k->dur;
         $b['methode'] = $k->methode;
         
-        $caripengasuh=Member::where("id",$k->pengasuh)->first();
-        if($caripengasuh){
-            $namapengasuh=$caripengasuh->name;
-        }else{
-            $namapengasuh="-";
-        }
-        
-        $b['pengasuh'] = $namapengasuh;
+        $b['pengasuh'] = array_key_exists($k->pengasuh, $namaPengasuhArr)
+            ? $namaPengasuhArr[$k->pengasuh]
+            : '-';
         $b['gfrom'] = $k->gfrom;
         $b['nama'] = $k->nama;
         $b['catatan'] = $k->catatan;
@@ -5119,15 +5256,10 @@ public function confirmasipembayaran(Request $request){
         $b['tgl_adopt'] = $k->tgl_adopt;
         $b['highlight'] = $k->highlight;
         
-          $cariexp=Dataadopsi::where("idpohon",$k->idpohon)->first();
-        if($cariexp){
-            $exp=$cariexp->tgl_exp;
-        }else{
-            $exp="-";
-        }
-        
-        
-        $b['tgl_exp'] = $exp;
+        $b['tgl_exp'] = array_key_exists($k->idpohon, $expArr)
+            ? ($expArr[$k->idpohon] ?: '-')
+            : '-';
+        $b['jml_adopsi'] = $adopsiCount[$k->idpohon] ?? 0;
                 
         array_push($items, $b);
       }
@@ -5365,6 +5497,289 @@ public function confirmasipembayaran(Request $request){
     $b['tgl_exp'] = $exp;
 
     return $b;
+  }
+
+  // Status Pohon untuk aplikasi mobile (menu Admin). Logika sama dengan
+  // halaman web /admin/status-pohon (src/lib/status-pohon.ts): status efektif,
+  // filter provinsi/lokasi/tahun(riwayat adopsi)/bulan/pemilik/harga/cari,
+  // urutan default terbaru diadopsi/dipesan — semuanya di server + paginasi.
+  public function statuspohon(Request $request){
+    $idmember = (int) $request->query('idmember', 0);
+    $levelAdmin = $idmember > 0 ? Member::where('id', $idmember)->value('admin') : null;
+    if ((int) $levelAdmin !== 1) {
+      return response()->json(['message' => 'Menu ini hanya untuk admin.'], 403);
+    }
+    $this->bukaBekuKedaluwarsa();
+
+    $kunci = function ($v) { return preg_replace('/[^a-z0-9]/', '', strtolower(trim((string) $v))); };
+    $terbaca = function ($s) { return strpos($s, ' ') !== false || $s !== strtolower($s); };
+    $tglValid = function ($v) {
+      $s = trim((string) $v);
+      return (preg_match('/^\d{4}-\d{2}-\d{2}/', $s) && strpos($s, '0000') !== 0) ? substr($s, 0, 10) : null;
+    };
+
+    // Lokasi: kolom desa di data_pohon kadang berisi desa.nama, kadang desa.label.
+    $peta = [];
+    foreach (Desa::all() as $d) {
+      $label = trim(preg_replace('/\s+/', ' ', (string) $d->label));
+      $nama = trim(preg_replace('/\s+/', ' ', (string) $d->nama));
+      $tampil = ($label !== '' && $terbaca($label)) ? $label
+        : (($nama !== '' && $terbaca($nama)) ? $nama : ucwords($label !== '' ? $label : $nama));
+      $info = ['nama' => $nama, 'label' => $tampil, 'provinsi' => trim((string) $d->provinsi) ?: 'Lainnya'];
+      foreach ([$kunci($nama), $kunci($label)] as $k) {
+        if ($k !== '' && !isset($peta[$k])) $peta[$k] = $info;
+      }
+    }
+    $lokasiDari = function ($desa) use ($peta, $kunci) {
+      return $peta[$kunci($desa)] ?? ['nama' => (string) $desa, 'label' => (string) $desa, 'provinsi' => 'Lainnya'];
+    };
+
+    // Riwayat adopsi per pohon & tahun (adopsi terakhir di tahun itu).
+    $riwayat = [];
+    $rw = DB::table('data_adopsi as a')->leftJoin('member as m', 'm.id', '=', 'a.pengasuh')
+      ->get(['a.desa', 'a.idpohon', 'a.tgl_adopt', 'a.nama', 'm.name as donatur']);
+    foreach ($rw as $r) {
+      $tgl = $tglValid($r->tgl_adopt);
+      $kode = strtoupper(trim((string) $r->idpohon));
+      if (!$tgl || $kode === '') continue;
+      $k = $kunci($lokasiDari($r->desa)['nama']) . '|' . $kode;
+      $y = substr($tgl, 0, 4);
+      if (!isset($riwayat[$k][$y]) || $riwayat[$k][$y]['tgl'] < $tgl) {
+        $riwayat[$k][$y] = ['tgl' => $tgl, 'pengasuh' => trim((string) ($r->donatur ?? $r->nama ?? ''))];
+      }
+    }
+
+    $mentah = DB::table('data_pohon as p')
+      ->leftJoin('member as m', 'm.id', '=', 'p.pengasuh')
+      ->leftJoin('mitra as mt', 'mt.id', '=', 'p.mitra_id')
+      ->get(['p.id', 'p.idpohon', 'p.localname', 'p.species', 'p.desa', 'p.harga', 'p.adopted', 'p.beku',
+        'p.reserved_admin', 'p.reserved_name', 'p.mitra_id', 'p.tgl_adopt', 'p.tgl_pesan', 'p.foto_pohon',
+        'm.name as nama_pengasuh', 'mt.nama as mitra_nama']);
+
+    $pohon = [];
+    foreach ($mentah as $t) {
+      $adopted = strtolower((string) $t->adopted);
+      if ((int) $t->reserved_admin === 1) $statusKey = 'RESERVED_ADMIN';
+      elseif (strtolower((string) $t->beku) === 'yes') $statusKey = 'FROZEN';
+      elseif ($adopted === 'adopted') $statusKey = 'ADOPTED';
+      elseif ($t->mitra_id !== null) $statusKey = 'MITRA';
+      elseif ($adopted === 'reserved') $statusKey = 'RESERVED';
+      else $statusKey = 'AVAILABLE';
+      $lok = $lokasiDari($t->desa);
+      $tglA = $tglValid($t->tgl_adopt);
+      $tglP = $tglValid($t->tgl_pesan);
+      $pengasuh = trim((string) ($t->nama_pengasuh ?? ''));
+      $rwp = $riwayat[$kunci($lok['nama']) . '|' . strtoupper(trim((string) $t->idpohon))] ?? [];
+      if ($statusKey === 'ADOPTED' && $tglA && !isset($rwp[substr($tglA, 0, 4)])) {
+        $rwp[substr($tglA, 0, 4)] = ['tgl' => $tglA, 'pengasuh' => $pengasuh];
+      }
+      $pohon[] = [
+        't' => $t,
+        'status' => $adopted === 'adopted' ? 'ADOPTED' : ($adopted === 'reserved' ? 'RESERVED' : 'AVAILABLE'),
+        'statusKey' => $statusKey,
+        'statusSekarang' => null,
+        'lok' => $lok,
+        'tglA' => $tglA,
+        'tglP' => $tglP,
+        'pengasuh' => $pengasuh,
+        'riwayat' => $rwp,
+        'tahunPesan' => ($statusKey === 'RESERVED' && $tglP) ? substr($tglP, 0, 4) : null,
+        'harga' => (int) $t->harga,
+      ];
+    }
+
+    $ambil = function ($k) use ($request) { return trim((string) $request->query($k, '')); };
+    $provinsi = $ambil('provinsi');
+    $desa = $ambil('desa');
+    $q = strtolower($ambil('q'));
+    $petaTab = ['diadopsi' => 'ADOPTED', 'tersedia' => 'AVAILABLE', 'dipesan' => 'RESERVED'];
+    $tab = isset($petaTab[$ambil('status')]) ? $ambil('status') : '';
+    $pemilik = in_array($ambil('pemilik'), ['mitra', 'individu'], true) ? $ambil('pemilik') : '';
+    $urutOpsi = [
+      'terbaru' => 'Terbaru diadopsi/dipesan',
+      'terlama' => 'Terlama diadopsi/dipesan',
+      'kode' => 'Kode pohon (A–Z)',
+      'harga-tinggi' => 'Harga tertinggi',
+      'harga-rendah' => 'Harga terendah',
+    ];
+    $urut = isset($urutOpsi[$ambil('urut')]) ? $ambil('urut') : 'terbaru';
+    $perPage = min(100, max(5, (int) $request->query('per_page', 20)));
+    $page = max(1, (int) $request->query('page', 1));
+
+    // Filter dasar (provinsi, lokasi, cari) + mode tahun — sama dgn saringDasar web.
+    $saringDasar = function ($f) use ($pohon) {
+      $hasil = [];
+      foreach ($pohon as $p) {
+        $t = $p['t'];
+        if ($f['provinsi'] !== '' && $p['lok']['provinsi'] !== $f['provinsi']) continue;
+        if ($f['desa'] !== '' && $p['lok']['nama'] !== $f['desa']) continue;
+        if ($f['q'] !== '') {
+          $cocok = strpos(strtolower((string) $t->idpohon), $f['q']) !== false
+            || strpos(strtolower((string) $t->localname), $f['q']) !== false
+            || strpos(strtolower((string) $t->species), $f['q']) !== false
+            || strpos(strtolower($p['pengasuh']), $f['q']) !== false
+            || strpos(strtolower((string) $t->reserved_name), $f['q']) !== false;
+          if (!$cocok) {
+            foreach ($p['riwayat'] as $r) {
+              if (strpos(strtolower($r['pengasuh']), $f['q']) !== false) { $cocok = true; break; }
+            }
+          }
+          if (!$cocok) continue;
+        }
+        if ($f['tahun'] === '') { $hasil[] = $p; continue; }
+        if (isset($p['riwayat'][$f['tahun']])) {
+          $a = $p['riwayat'][$f['tahun']];
+          $p['statusSekarang'] = $p['statusKey'];
+          $p['status'] = 'ADOPTED';
+          $p['statusKey'] = 'ADOPTED';
+          $p['tglA'] = $a['tgl'];
+          $p['pengasuh'] = $a['pengasuh'] !== '' ? $a['pengasuh'] : $p['pengasuh'];
+          $hasil[] = $p;
+        } elseif ($p['tahunPesan'] === $f['tahun']) {
+          $hasil[] = $p;
+        }
+      }
+      return $hasil;
+    };
+    $tanggalAktivitas = function ($p) {
+      if ($p['statusKey'] === 'AVAILABLE') return null;
+      if ($p['status'] === 'ADOPTED' && $p['tglA']) return $p['tglA'];
+      return $p['tglP'] ?? $p['tglA'];
+    };
+
+    // Opsi filter (mengikuti provinsi & lokasi terpilih).
+    $provinsiOpsi = array_values(array_unique(array_map(function ($l) { return $l['provinsi']; }, $peta)));
+    sort($provinsiOpsi);
+    // Semua lokasi dikirim (aplikasi menyaring per provinsi di lembar filter).
+    $lokasiOpsi = [];
+    foreach ($peta as $l) {
+      $lokasiOpsi[$l['nama']] = ['value' => $l['nama'], 'label' => $l['label'], 'provinsi' => $l['provinsi']];
+    }
+    $lokasiOpsi = array_values($lokasiOpsi);
+    usort($lokasiOpsi, function ($a, $b) { return strcmp($a['provinsi'], $b['provinsi']) ?: strcasecmp($a['label'], $b['label']); });
+    $lokasiValid = array_column(array_filter($lokasiOpsi, function ($l) use ($provinsi) {
+      return $provinsi === '' || $l['provinsi'] === $provinsi;
+    }), 'value');
+    if ($desa !== '' && !in_array($desa, $lokasiValid, true)) $desa = '';
+
+    $dasarLokasi = $saringDasar(['provinsi' => $provinsi, 'desa' => $desa, 'q' => '', 'tahun' => '']);
+    $tahunSet = [];
+    $hargaSet = [];
+    foreach ($dasarLokasi as $p) {
+      foreach (array_keys($p['riwayat']) as $y) $tahunSet[(string) $y] = true;
+      if ($p['tahunPesan']) $tahunSet[$p['tahunPesan']] = true;
+      if ($p['harga'] > 0) $hargaSet[$p['harga']] = true;
+    }
+    $tahunOpsi = array_map('strval', array_keys($tahunSet));
+    rsort($tahunOpsi);
+    $hargaOpsi = array_keys($hargaSet);
+    sort($hargaOpsi);
+
+    $tahun = in_array($ambil('tahun'), $tahunOpsi, true) ? $ambil('tahun') : '';
+    $bulan = ($tahun !== '' && preg_match('/^(0[1-9]|1[0-2])$/', $ambil('bulan'))) ? $ambil('bulan') : '';
+    $harga = in_array((int) $ambil('harga'), $hargaOpsi, true) ? (int) $ambil('harga') : 0;
+
+    $tersaring = array_values(array_filter(
+      $saringDasar(['provinsi' => $provinsi, 'desa' => $desa, 'q' => $q, 'tahun' => $tahun]),
+      function ($p) use ($harga, $pemilik, $tahun, $bulan, $tanggalAktivitas) {
+        if ($harga && $p['harga'] !== $harga) return false;
+        if ($pemilik === 'mitra' && $p['t']->mitra_id === null) return false;
+        if ($pemilik === 'individu' && $p['t']->mitra_id !== null) return false;
+        if ($bulan !== '' && strpos((string) $tanggalAktivitas($p), "{$tahun}-{$bulan}") !== 0) return false;
+        return true;
+      }
+    ));
+
+    $hitung = function ($k) use ($tersaring) {
+      return count(array_filter($tersaring, function ($p) use ($k) { return $p['statusKey'] === $k; }));
+    };
+    $jumlah = [
+      'semua' => count($tersaring),
+      'diadopsi' => $hitung('ADOPTED'),
+      'tersedia' => $hitung('AVAILABLE'),
+      'dipesan' => $hitung('RESERVED'),
+    ];
+
+    $baris = $tab !== '' ? array_values(array_filter($tersaring, function ($p) use ($tab, $petaTab) {
+      return $p['statusKey'] === $petaTab[$tab];
+    })) : $tersaring;
+
+    $kode = function ($a, $b) { return strnatcasecmp((string) $a['t']->idpohon, (string) $b['t']->idpohon); };
+    usort($baris, function ($a, $b) use ($urut, $kode, $tanggalAktivitas) {
+      if ($urut === 'kode') return $kode($a, $b);
+      if ($urut === 'harga-tinggi') return ($b['harga'] <=> $a['harga']) ?: $kode($a, $b);
+      if ($urut === 'harga-rendah') return ($a['harga'] <=> $b['harga']) ?: $kode($a, $b);
+      $ta = $tanggalAktivitas($a);
+      $tb = $tanggalAktivitas($b);
+      if ($ta && $tb && $ta !== $tb) return $urut === 'terlama' ? strcmp($ta, $tb) : strcmp($tb, $ta);
+      if ($ta && !$tb) return -1;
+      if (!$ta && $tb) return 1;
+      return $kode($a, $b);
+    });
+
+    $label = [
+      'AVAILABLE' => 'Tersedia', 'RESERVED' => 'Dipesan', 'ADOPTED' => 'Teradopsi',
+      'FROZEN' => 'Pohon Sedang Dibekukan', 'RESERVED_ADMIN' => 'Dipesan Admin', 'MITRA' => 'Dipesan Mitra',
+    ];
+    // Label tampilan seperti tampilanStatusTree web: mitra > dipesan admin > beku > status.
+    $tampilan = function ($p, $status) {
+      $t = $p['t'];
+      if ($t->mitra_id !== null) return 'MITRA';
+      if ((int) $t->reserved_admin === 1) return 'RESERVED_ADMIN';
+      if (strtolower((string) $t->beku) === 'yes') return 'FROZEN';
+      return $status;
+    };
+
+    $total = count($baris);
+    $totalHal = max(1, (int) ceil($total / $perPage));
+    $page = min($page, $totalHal);
+    $data = [];
+    foreach (array_slice($baris, ($page - 1) * $perPage, $perPage) as $p) {
+      $t = $p['t'];
+      $tgl = $tanggalAktivitas($p);
+      $tampil = $p['statusSekarang'] !== null ? 'ADOPTED' : $tampilan($p, $p['status']);
+      $sekarang = $p['statusSekarang'] !== null ? $tampilan($p, $p['statusSekarang'] === 'ADOPTED' ? 'ADOPTED' : ($p['statusSekarang'] === 'RESERVED' ? 'RESERVED' : 'AVAILABLE')) : null;
+      $orang = $p['status'] === 'ADOPTED' ? $p['pengasuh']
+        : (trim((string) $t->reserved_name) !== '' ? trim((string) $t->reserved_name) : ($p['status'] === 'RESERVED' ? $p['pengasuh'] : ''));
+      if (in_array($orang, ['-', '0'], true)) $orang = '';
+      $data[] = [
+        'id' => (int) $t->id,
+        'idpohon' => $t->idpohon,
+        'localname' => $t->localname,
+        'species' => $t->species,
+        'foto_pohon' => $t->foto_pohon,
+        'lokasi' => $p['lok']['label'],
+        'provinsi' => $p['lok']['provinsi'],
+        'harga' => $p['harga'],
+        'status_key' => $tampil,
+        'status_label' => $label[$tampil] ?? $tampil,
+        'status_sekarang' => ($sekarang !== null && $sekarang !== 'ADOPTED') ? ($label[$sekarang] ?? $sekarang) : null,
+        'orang' => $orang,
+        'mitra_nama' => $t->mitra_nama,
+        'tanggal' => $tgl,
+        'jenis_tanggal' => $tgl ? (($p['status'] === 'ADOPTED' && $tgl === $p['tglA']) ? 'adopsi' : 'pesan') : null,
+      ];
+    }
+
+    return response()->json([
+      'data' => $data,
+      'total' => $total,
+      'page' => $page,
+      'per_page' => $perPage,
+      'total_halaman' => $totalHal,
+      'jumlah' => $jumlah,
+      'filter' => [
+        'status' => $tab, 'provinsi' => $provinsi, 'desa' => $desa, 'tahun' => $tahun, 'bulan' => $bulan,
+        'pemilik' => $pemilik, 'harga' => $harga ?: '', 'q' => $ambil('q'), 'urut' => $urut,
+      ],
+      'opsi' => [
+        'provinsi' => $provinsiOpsi,
+        'lokasi' => $lokasiOpsi,
+        'tahun' => $tahunOpsi,
+        'harga' => $hargaOpsi,
+        'urut' => array_map(function ($v, $l) { return ['value' => $v, 'label' => $l]; }, array_keys($urutOpsi), array_values($urutOpsi)),
+      ],
+    ]);
   }
 
   public function pohonmapall(Request $request){
@@ -5614,6 +6029,103 @@ public function confirmasipembayaran(Request $request){
     ]);
   }
 
+  // Nama penerima efektif di sertifikat (nama_sertifikat menang bila terisi).
+  private function namaSertifikatEfektif($r){
+    $ns = trim((string) ($r->nama_sertifikat ?? ''));
+    return $ns !== '' ? $ns : trim((string) $r->nama);
+  }
+
+  // Satu certnum = satu penerima. Bila baris-baris ini (satu penerima) kini
+  // beda penerima dari baris lain yang bernomor sama (nama diubah setelah
+  // nomor terbit), beri baris-baris ini SATU nomor baru berkode & tahun
+  // sama. Mengembalikan certnum akhir.
+  private function pisahkanCertnumBila($rows){
+    $rows = collect(is_iterable($rows) ? $rows : [$rows])->values();
+    if ($rows->isEmpty()) return '';
+    $certnum = trim((string) $rows->first()->certnum);
+    if ($certnum === '') return $certnum;
+    $ids = $rows->pluck('id')->all();
+    $lain = Dataadopsi::where('certnum', $certnum)->whereNotIn('id', $ids)->get();
+    if ($lain->isEmpty()) return $certnum;
+    $namaSaya = mb_strtolower($this->namaSertifikatEfektif($rows->first()));
+    $beda = $lain->contains(function ($r) use ($namaSaya) {
+      return mb_strtolower($this->namaSertifikatEfektif($r)) !== $namaSaya;
+    });
+    if (!$beda) return $certnum;
+    $bagian = explode('/', $certnum);
+    if (count($bagian) < 3) return $certnum;
+    $tahun = array_pop($bagian);
+    array_shift($bagian);
+    $kode = implode('/', $bagian);
+    $terkunci = DB::statement('SELECT GET_LOCK(?, 5)', ['isi_certnum']);
+    try {
+      $baru = sprintf('%03d/%s/%s', $this->urutCertnum($kode, $tahun), $kode, $tahun);
+      Dataadopsi::whereIn('id', $ids)->update(['certnum' => $baru]);
+    } finally {
+      if ($terkunci) DB::statement('SELECT RELEASE_LOCK(?)', ['isi_certnum']);
+    }
+    return $baru;
+  }
+
+  // Edit nama & email pengadopsi oleh akun mitra. `ids` = baris data_adopsi
+  // satu sertifikat (dipisah koma); semuanya harus milik mitra akun ini dan
+  // bernomor sertifikat sama. Belum masuk antrian tagging (proses < 2): nama
+  // tagging ikut diubah → papan & sertifikat berubah. Sudah masuk antrian:
+  // papan dikunci, hanya nama di sertifikat (nama_sertifikat) yang berubah.
+  public function mitraeditpengadopsi(Request $request){
+    $m = Member::find((int) $request->input('idmember'));
+    if (!$m || !(int)($m->mitra_id ?? 0)) {
+      return response()->json(['value' => '403', 'pesan' => 'Akun bukan mitra'], 403);
+    }
+    $ids = collect(explode(',', (string) $request->input('ids', $request->input('id'))))
+      ->map(fn ($v) => (int) trim($v))->filter(fn ($v) => $v > 0)->unique()->values();
+    if ($ids->isEmpty() || $ids->count() > 500) {
+      return response()->json(['value' => '400', 'pesan' => 'Data adopsi tidak valid'], 400);
+    }
+    $rows = Dataadopsi::whereIn('id', $ids)->get();
+    if ($rows->count() !== $ids->count()
+        || $rows->contains(fn ($r) => (int) $r->mitra_id !== (int) $m->mitra_id)) {
+      return response()->json(['value' => '404', 'pesan' => 'Data adopsi tidak ditemukan'], 404);
+    }
+    if ($rows->pluck('certnum')->map(fn ($c) => trim((string) $c))->unique()->count() > 1) {
+      return response()->json(['value' => '400', 'pesan' => 'Baris yang diedit harus satu sertifikat'], 400);
+    }
+    $nama = mb_substr(trim((string) $request->input('nama')), 0, 255);
+    if ($nama === '') {
+      return response()->json(['value' => '400', 'pesan' => 'Nama pengadopsi wajib diisi'], 400);
+    }
+    $email = trim((string) $request->input('email'));
+    if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+      return response()->json(['value' => '400', 'pesan' => 'Format email tidak valid'], 400);
+    }
+
+    $terkunci = $rows->contains(fn ($r) => (int) $r->proses >= 2);
+    $certLama = trim((string) $rows->first()->certnum);
+    DB::transaction(function () use ($rows, $terkunci, $nama, $email) {
+      foreach ($rows as $r) {
+        if ($terkunci) {
+          $r->nama_sertifikat = $nama;
+        } else {
+          $r->nama = $nama;
+          $r->nama_sertifikat = null;
+        }
+        if ($email !== '') $r->email = mb_substr($email, 0, 255);
+        $r->save();
+      }
+    });
+    $certnum = $this->pisahkanCertnumBila($rows);
+
+    return response()->json([
+      'value' => '200',
+      'terkunci' => $terkunci,
+      'certnum' => $certnum,
+      'certnum_baru' => $certnum !== $certLama,
+      'pesan' => $terkunci
+        ? 'Pohon sudah masuk proses tagging — nama di papan tetap, nama di sertifikat berhasil diperbarui.'
+        : 'Data pengadopsi berhasil diperbarui.',
+    ]);
+  }
+
   // Data sertifikat adopsi publik by certnum (halaman /sertifikat web).
   // Satu certnum menutup satu invoice (bisa >1 pohon) → jml_pohon dihitung
   // dari baris data_adopsi ber-certnum sama (lebih akurat daripada
@@ -5631,11 +6143,17 @@ public function confirmasipembayaran(Request $request){
   // kirimemailsertifikat (hadiah). JANGAN ubah bentuk data: cert-check.mjs
   // terkalibrasi ke response sertifikatpublik.
   private function dataSertifikat($certnum){
-    $da = Dataadopsi::join('desa', 'desa.nama', '=', 'data_adopsi.desa')
+    // data_adopsi.desa bisa berisi nama ("Batu Raja") atau label/slug desa
+    // ("baturajar") — cocokkan keduanya, utamakan baris yang cocok nama.
+    $da = Dataadopsi::join('desa', function ($j) {
+        $j->on('desa.nama', '=', 'data_adopsi.desa')
+          ->orOn('desa.label', '=', 'data_adopsi.desa');
+      })
       ->join('data_pohon', 'data_pohon.idpohon', '=', 'data_adopsi.idpohon')
       ->where('data_adopsi.certnum', $certnum)
+      ->orderByRaw('desa.nama = data_adopsi.desa DESC')
       ->first(['data_adopsi.*', 'desa.provinsi', 'desa.kabupaten', 'desa.kecamatan',
-        'desa.label AS desa_label',
+        'desa.label AS desa_label', 'desa.nama AS desa_nama_master',
         // Skema/institusi dari master data lokasi ("Customary Forest/HA",
         // "Village Forest", dst.) — mengikuti input admin, dipakai di baris
         // lokasi sertifikat menggantikan teks tetap "Village Forest".
@@ -5644,6 +6162,12 @@ public function confirmasipembayaran(Request $request){
     if (!$da || trim((string)$da->certnum) === '') {
       return null;
     }
+    // Nama tampil desa: bila data adopsi menyimpan label/slug ("baturajar"),
+    // pakai nama master ("Batu Raja") supaya sertifikat tidak menampilkan slug.
+    if ((string)$da->desa_label === (string)$da->desa && trim((string)$da->desa_nama_master) !== '') {
+      $da->desa_label = $da->desa_nama_master;
+    }
+    unset($da->desa_nama_master);
     $da->jml_pohon = Dataadopsi::where('certnum', $certnum)->count();
     // Kepemilikan halaman "Bagikan" & sertifikat (mitra = pembayar). Adopsi
     // mitra menulis pengasuh=0 → pemilik ditentukan lewat confirmation.
@@ -5990,6 +6514,635 @@ public function confirmasipembayaran(Request $request){
     return response()->json(['value' => '200', 'pesan' => 'Success', 'cover' => $name]);
   }
 
+  // ===== Desain tagging global untuk pengadopsi biasa (admin) =====
+  public function taggingtemplatelist(){
+    return response()->json(DB::table('tagging_templates')->orderByDesc('id')->get());
+  }
+
+  public function taggingtemplateaktif(){
+    $row = DB::table('tagging_templates')->where('aktif', 1)->orderByDesc('id')->first();
+    return response()->json($row ?: null);
+  }
+
+  private function cekAdminKeyTagging(Request $request){
+    $k = env('ADMIN_API_KEY', '');
+    return $k !== '' && hash_equals($k, (string)$request->header('X-Admin-Key', ''));
+  }
+
+  public function uploadtaggingtemplate(Request $request){
+    if (!$this->cekAdminKeyTagging($request)) {
+      return response()->json(['value' => '403', 'pesan' => 'Forbidden'], 403);
+    }
+    if (!$request->hasFile('image')) {
+      return response()->json(['value' => '400', 'pesan' => 'File gambar wajib diisi'], 400);
+    }
+    $file = $request->file('image');
+    $ext = strtolower($file->getClientOriginalExtension());
+    if (!in_array($ext, ['jpg', 'jpeg', 'png', 'webp'])) {
+      return response()->json(['value' => '400', 'pesan' => 'Ekstensi harus jpg/jpeg/png/webp'], 400);
+    }
+    if ($file->getSize() > 2 * 1024 * 1024) {
+      return response()->json(['value' => '400', 'pesan' => 'Ukuran maksimal 2MB'], 400);
+    }
+    $namaFile = 'tagtemplate_' . time() . '_' . substr(md5($file->getClientOriginalName() . microtime()), 0, 6) . '.' . $ext;
+    $dest = base_path('public/assets');
+    if (!file_exists($dest)) mkdir($dest, 0775, true);
+    $file->move($dest, $namaFile);
+    $id = DB::table('tagging_templates')->insertGetId([
+      'nama' => trim((string)$request->input('nama', '')) ?: ('Desain ' . date('Y-m-d H:i')),
+      'file' => $namaFile,
+      'aktif' => 0,
+      'created_at' => now(),
+      'updated_at' => now(),
+    ]);
+    return response()->json(['value' => '200', 'pesan' => 'Desain tagging tersimpan.', 'id' => $id, 'file' => $namaFile]);
+  }
+
+  public function aktifkantaggingtemplate(Request $request){
+    if (!$this->cekAdminKeyTagging($request)) {
+      return response()->json(['value' => '403', 'pesan' => 'Forbidden'], 403);
+    }
+    $id = (int)$request->input('id');
+    if (!$id || !DB::table('tagging_templates')->where('id', $id)->exists()) {
+      return response()->json(['value' => '404', 'pesan' => 'Desain tidak ditemukan'], 404);
+    }
+    DB::table('tagging_templates')->update(['aktif' => 0, 'updated_at' => now()]);
+    DB::table('tagging_templates')->where('id', $id)->update(['aktif' => 1, 'updated_at' => now()]);
+    return response()->json(['value' => '200', 'pesan' => 'Desain tagging diaktifkan.']);
+  }
+
+  public function hapustaggingtemplate(Request $request){
+    if (!$this->cekAdminKeyTagging($request)) {
+      return response()->json(['value' => '403', 'pesan' => 'Forbidden'], 403);
+    }
+    $id = (int)$request->input('id');
+    $row = DB::table('tagging_templates')->where('id', $id)->first();
+    if (!$row) {
+      return response()->json(['value' => '404', 'pesan' => 'Desain tidak ditemukan'], 404);
+    }
+    DB::table('tagging_templates')->where('id', $id)->delete();
+    $path = base_path('public/assets/' . $row->file);
+    if (file_exists($path)) @unlink($path);
+    if ((int)$row->aktif === 1) {
+      $lain = DB::table('tagging_templates')->orderByDesc('id')->first();
+      if ($lain) DB::table('tagging_templates')->where('id', $lain->id)->update(['aktif' => 1, 'updated_at' => now()]);
+    }
+    return response()->json(['value' => '200', 'pesan' => 'Desain tagging dihapus.']);
+  }
+
+  // ===== Landing page mitra: hero + FAQ (admin) =====
+  public function mitralandingdetail(){
+    $settings = DB::table('mitra_landing_settings')->pluck('value', 'key')->all();
+    $faqs = DB::table('mitra_faqs')->where('aktif', 1)->orderBy('urutan')->orderBy('id')->get();
+    return response()->json(['settings' => $settings, 'faqs' => $faqs]);
+  }
+
+  public function uploadmitrahero(Request $request){
+    if (!$this->cekAdminKeyTagging($request)) {
+      return response()->json(['value' => '403', 'pesan' => 'Forbidden'], 403);
+    }
+    if (!$request->hasFile('image')) {
+      return response()->json(['value' => '400', 'pesan' => 'File gambar wajib diisi'], 400);
+    }
+    $file = $request->file('image');
+    $ext = strtolower($file->getClientOriginalExtension());
+    if (!in_array($ext, ['jpg', 'jpeg', 'png', 'webp'])) {
+      return response()->json(['value' => '400', 'pesan' => 'Ekstensi harus jpg/jpeg/png/webp'], 400);
+    }
+    if ($file->getSize() > 3 * 1024 * 1024) {
+      return response()->json(['value' => '400', 'pesan' => 'Ukuran maksimal 3MB'], 400);
+    }
+    $nama = 'hero_mitra_' . time() . '_' . substr(md5($file->getClientOriginalName() . microtime()), 0, 6) . '.' . $ext;
+    $dest = base_path('public/assets');
+    if (!file_exists($dest)) mkdir($dest, 0775, true);
+    $file->move($dest, $nama);
+    DB::table('mitra_landing_settings')->updateOrInsert(
+      ['key' => 'hero_image'],
+      ['value' => $nama, 'created_at' => now(), 'updated_at' => now()]
+    );
+    return response()->json(['value' => '200', 'pesan' => 'Foto hero tersimpan.', 'file' => $nama]);
+  }
+
+  public function tambahmitrafb(Request $request){
+    if (!$this->cekAdminKeyTagging($request)) {
+      return response()->json(['value' => '403', 'pesan' => 'Forbidden'], 403);
+    }
+    $pertanyaanId = trim((string)$request->input('pertanyaan_id', ''));
+    $jawabanId = trim((string)$request->input('jawaban_id', ''));
+    if ($pertanyaanId === '' || $jawabanId === '') {
+      return response()->json(['value' => '400', 'pesan' => 'Pertanyaan dan jawaban (ID) wajib diisi'], 400);
+    }
+    $id = DB::table('mitra_faqs')->insertGetId([
+      'pertanyaan_id' => $pertanyaanId,
+      'jawaban_id' => $jawabanId,
+      'pertanyaan_en' => trim((string)$request->input('pertanyaan_en', '')),
+      'jawaban_en' => trim((string)$request->input('jawaban_en', '')),
+      'urutan' => (int)$request->input('urutan', 0),
+      'aktif' => 1,
+      'created_at' => now(),
+      'updated_at' => now(),
+    ]);
+    return response()->json(['value' => '200', 'pesan' => 'FAQ ditambahkan.', 'id' => $id]);
+  }
+
+  public function editmitrafb(Request $request){
+    if (!$this->cekAdminKeyTagging($request)) {
+      return response()->json(['value' => '403', 'pesan' => 'Forbidden'], 403);
+    }
+    $id = (int)$request->input('id');
+    if (!$id || !DB::table('mitra_faqs')->where('id', $id)->exists()) {
+      return response()->json(['value' => '404', 'pesan' => 'FAQ tidak ditemukan'], 404);
+    }
+    DB::table('mitra_faqs')->where('id', $id)->update([
+      'pertanyaan_id' => trim((string)$request->input('pertanyaan_id', '')),
+      'jawaban_id' => trim((string)$request->input('jawaban_id', '')),
+      'pertanyaan_en' => trim((string)$request->input('pertanyaan_en', '')),
+      'jawaban_en' => trim((string)$request->input('jawaban_en', '')),
+      'urutan' => (int)$request->input('urutan', 0),
+      'updated_at' => now(),
+    ]);
+    return response()->json(['value' => '200', 'pesan' => 'FAQ diperbarui.']);
+  }
+
+  public function hapusmitrafb(Request $request){
+    if (!$this->cekAdminKeyTagging($request)) {
+      return response()->json(['value' => '403', 'pesan' => 'Forbidden'], 403);
+    }
+    $id = (int)$request->input('id');
+    if (!$id) {
+      return response()->json(['value' => '404', 'pesan' => 'FAQ tidak ditemukan'], 404);
+    }
+    DB::table('mitra_faqs')->where('id', $id)->delete();
+    return response()->json(['value' => '200', 'pesan' => 'FAQ dihapus.']);
+  }
+
+  // ===== REST API untuk integrasi eksternal (token + scope) =====
+  private function adminKeyValid(Request $request){
+    $k=env('ADMIN_API_KEY', '');
+    return $k !== '' && hash_equals($k, (string)$request->header('X-Admin-Key', ''));
+  }
+
+  public function apiKeyList(Request $request){
+    if (!$this->adminKeyValid($request)) {
+      return response()->json(['value'=>'403','pesan'=>'Forbidden'], 403);
+    }
+    $rows=DB::table('api_keys')->orderByDesc('id')->get([
+      'id','nama','scopes','created_by','last_used_at','expires_at','revoked_at','created_at'
+    ])->map(function($r){
+      $r->scopes=json_decode((string)$r->scopes, true) ?: [];
+      return $r;
+    });
+    return response()->json(['value'=>'200','data'=>$rows]);
+  }
+
+  public function apiKeyCreate(Request $request){
+    if (!$this->adminKeyValid($request)) {
+      return response()->json(['value'=>'403','pesan'=>'Forbidden'], 403);
+    }
+    $nama=trim((string)$request->input('nama'));
+    if ($nama==='') return response()->json(['value'=>'400','pesan'=>'Nama API wajib diisi'], 400);
+    $didakan=['adopsi','pemantauan','ringkasan','user'];
+    $scopes=$request->input('scopes', []);
+    if (!is_array($scopes)) $scopes=[$scopes];
+    $scopes=array_values(array_unique(array_intersect($didakan, array_map('strval', $scopes))));
+    if (count($scopes)===0) {
+      return response()->json(['value'=>'400','pesan'=>'Pilih minimal satu scope'], 400);
+    }
+    $hari=(int)$request->input('expiry_days', 30);
+    if (!in_array($hari, [0,7,30,90], true)) $hari=30;
+    $token='pa_live_'.bin2hex(random_bytes(24));
+    $id=DB::table('api_keys')->insertGetId([
+      'nama'=>$nama,
+      'token_hash'=>hash('sha256', $token),
+      'scopes'=>json_encode($scopes),
+      'created_by'=>(int)$request->input('iduser', 0) ?: null,
+      'expires_at'=>$hari > 0 ? now()->addDays($hari) : null,
+      'created_at'=>now(),
+      'updated_at'=>now(),
+    ]);
+    return response()->json(['value'=>'200','id'=>$id,'token'=>$token,'scopes'=>$scopes,'expires_at'=>$hari > 0 ? now()->addDays($hari)->toDateTimeString() : null]);
+  }
+
+  public function apiKeyRevoke(Request $request){
+    if (!$this->adminKeyValid($request)) {
+      return response()->json(['value'=>'403','pesan'=>'Forbidden'], 403);
+    }
+    $id=(int)$request->input('id');
+    if (!$id) return response()->json(['value'=>'400','pesan'=>'ID tidak valid'], 400);
+    DB::table('api_keys')->where('id',$id)->update(['revoked_at'=>now(),'updated_at'=>now()]);
+    return response()->json(['value'=>'200','pesan'=>'Token dicabut']);
+  }
+
+  private function integrasiAuth(Request $request, string $scope){
+    $header=(string)$request->header('Authorization','');
+    if (!preg_match('/^Bearer\s+(.+)$/i', $header, $m)) {
+      return response()->json(['value'=>'401','pesan'=>'Bearer token wajib'], 401);
+    }
+    $hash=hash('sha256', trim($m[1]));
+    $row=DB::table('api_keys')->where('token_hash',$hash)->whereNull('revoked_at')->first();
+    if (!$row) return response()->json(['value'=>'401','pesan'=>'Token tidak valid'], 401);
+    if ($row->expires_at && strtotime((string)$row->expires_at) <= time()) {
+      return response()->json(['value'=>'401','pesan'=>'Token sudah kedaluwarsa'], 401);
+    }
+    $scopes=json_decode((string)$row->scopes, true) ?: [];
+    if (!in_array($scope, $scopes, true)) {
+      return response()->json(['value'=>'403','pesan'=>'Token tidak punya akses '.$scope], 403);
+    }
+    DB::table('api_keys')->where('id',$row->id)->update(['last_used_at'=>now()]);
+    return null;
+  }
+
+  private function halaman(Request $request){
+    $hal=max(1,(int)$request->input('page',1));
+    $per=min(100,max(1,(int)$request->input('per_page',50)));
+    return [$hal,$per,($hal-1)*$per];
+  }
+
+  public function integrasiAdopsi(Request $request){
+    if ($e=$this->integrasiAuth($request,'adopsi')) return $e;
+    [$hal,$per,$offset]=$this->halaman($request);
+    $total=DB::table('data_adopsi')->count();
+    $rows=DB::table('data_adopsi as a')
+      ->leftJoin('member as m','m.id','=','a.pengasuh')
+      ->orderByDesc('a.id')
+      ->skip($offset)->take($per)
+      ->get([
+        'a.id','a.idpohon','a.desa','a.pengasuh','a.nama as nama_adopsi','a.email',
+        'a.price','a.cur','a.tgl_adopt','a.certnum','a.dur','a.memo','a.proses',
+        'a.invoice','a.tgl_exp','m.name as nama_member'
+      ]);
+    return response()->json(['value'=>'200','page'=>$hal,'per_page'=>$per,'total'=>$total,'data'=>$rows]);
+  }
+
+  public function integrasiPemantauan(Request $request){
+    if ($e=$this->integrasiAuth($request,'pemantauan')) return $e;
+    [$hal,$per,$offset]=$this->halaman($request);
+    $total=DB::table('foto_tagging')->count();
+    $rows=DB::table('foto_tagging as f')
+      ->leftJoin('data_pohon as p','p.idpohon','=','f.idpohon')
+      ->orderByDesc('f.id')
+      ->skip($offset)->take($per)
+      ->get([
+        'f.id','f.idpohon','f.tanggal','f.foto','f.keterangan','f.idmember','f.caption',
+        'f.idadopsi','f.urlGambar','p.localname','p.desa'
+      ]);
+    return response()->json(['value'=>'200','page'=>$hal,'per_page'=>$per,'total'=>$total,'data'=>$rows]);
+  }
+
+  public function integrasiRingkasan(Request $request){
+    if ($e=$this->integrasiAuth($request,'ringkasan')) return $e;
+    $tahun=(int)date('Y');
+    $total=DB::table('data_adopsi as a')
+      ->leftJoin('confirmation as c','c.invoice','=','a.invoice')
+      ->where(function($q){ $q->whereNull('c.id')->orWhere('c.confirmation','yes'); })
+      ->sum('a.price');
+    $tahunIni=DB::table('data_adopsi as a')
+      ->leftJoin('confirmation as c','c.invoice','=','a.invoice')
+      ->where(function($q){ $q->whereNull('c.id')->orWhere('c.confirmation','yes'); })
+      ->whereYear('a.tgl_adopt',$tahun)
+      ->selectRaw('SUM(a.price) AS total, COUNT(*) AS pohon')->first();
+    $pohon=DB::table('data_pohon')
+      ->selectRaw("SUM(adopted='available') AS tersedia, SUM(adopted='adopted') AS teradopsi, COUNT(*) AS total")
+      ->first();
+    return response()->json([
+      'value'=>'200',
+      'total_dana'=>(int)$total,
+      'tahun'=>$tahun,
+      'dana_tahun_ini'=>(int)($tahunIni->total ?? 0),
+      'pohon_tahun_ini'=>(int)($tahunIni->pohon ?? 0),
+      'pohon'=>[
+        'tersedia'=>(int)($pohon->tersedia ?? 0),
+        'teradopsi'=>(int)($pohon->teradopsi ?? 0),
+        'total'=>(int)($pohon->total ?? 0),
+      ],
+    ]);
+  }
+
+  public function integrasiUser(Request $request){
+    if ($e=$this->integrasiAuth($request,'user')) return $e;
+    [$hal,$per,$offset]=$this->halaman($request);
+    $total=DB::table('member')->count();
+    $rows=DB::table('member')
+      ->orderByDesc('id')->skip($offset)->take($per)
+      ->get(['id','name','emaile','hp','admin','aktif','mitra_id','confirmed','created_at']);
+    return response()->json(['value'=>'200','page'=>$hal,'per_page'=>$per,'total'=>$total,'data'=>$rows]);
+  }
+
+  // ===== Desain sertifikat & kirim email oleh mitra =====
+  private function mitraIdDariMember($idmember){
+    $m=Member::find((int)$idmember);
+    return $m && $m->mitra_id ? (int)$m->mitra_id : 0;
+  }
+
+  private function designSertifikatMitra($mitraId){
+    return DB::table('mitra_sertifikat_designs')->where('mitra_id',$mitraId)->first();
+  }
+
+  // Batas email sertifikat per mitra per hari. Default diatur admin di
+  // tabel pengaturan_aplikasi (kunci mitra_email_harian); tiap mitra bisa
+  // punya batas khusus di mitra_sertifikat_designs.batas_email_harian.
+  private function batasEmailMitraDefault(){
+    $v=DB::table('pengaturan_aplikasi')->where('kunci','mitra_email_harian')->value('nilai');
+    return ($v!==null && (int)$v>0) ? (int)$v : 20;
+  }
+
+  private function emailMitraHariIni(){
+    return DB::table('audit_logs')
+      ->where('endpoint','mitra/sertifikat/kirim')
+      ->where('created_at','>=',date('Y-m-d').' 00:00:00');
+  }
+
+  private function kuotaEmailMitra($mitraId){
+    $d=$this->designSertifikatMitra($mitraId);
+    $default=$this->batasEmailMitraDefault();
+    $khusus=($d && $d->batas_email_harian!==null) ? (int)$d->batas_email_harian : null;
+    $batas=$khusus!==null ? $khusus : $default;
+    $terpakai=$this->emailMitraHariIni()->where('mitra_id',$mitraId)->count();
+    return ['batas'=>$batas,'khusus'=>$khusus,'default'=>$default,'terpakai'=>$terpakai,'sisa'=>max(0,$batas-$terpakai)];
+  }
+
+  public function mitrasertifikatkuota(Request $request){
+    $mitraId=$this->mitraIdDariMember($request->input('idmember',0));
+    if (!$mitraId) return response()->json(['value'=>'403','pesan'=>'Akun bukan mitra'],403);
+    return response()->json(['value'=>'200','data'=>$this->kuotaEmailMitra($mitraId)]);
+  }
+
+  public function adminMitraSertifikatBatas(Request $request){
+    if (!$this->adminKeyValid($request)) return response()->json(['value'=>'403','pesan'=>'Forbidden'],403);
+    $iduser=(int)$request->input('iduser',0) ?: null;
+    if ($request->has('batas_default')) {
+      $n=filter_var($request->input('batas_default'),FILTER_VALIDATE_INT);
+      if ($n===false || $n<1 || $n>1000) return response()->json(['value'=>'400','pesan'=>'Batas default harus 1–1000 email per hari'],400);
+      DB::table('pengaturan_aplikasi')->updateOrInsert(
+        ['kunci'=>'mitra_email_harian'],
+        ['nilai'=>(string)$n,'updated_by'=>$iduser,'updated_at'=>now()]
+      );
+      return response()->json(['value'=>'200','pesan'=>'Batas default diperbarui menjadi '.$n.' email per hari']);
+    }
+    $id=(int)$request->input('id',0);
+    if (!$id) return response()->json(['value'=>'400','pesan'=>'Parameter tidak valid'],400);
+    $mentah=trim((string)$request->input('batas',''));
+    $batas=null;
+    if ($mentah!=='') {
+      $batas=filter_var($mentah,FILTER_VALIDATE_INT);
+      if ($batas===false || $batas<0 || $batas>1000) return response()->json(['value'=>'400','pesan'=>'Batas khusus harus 0–1000 email per hari'],400);
+    }
+    $ubah=DB::table('mitra_sertifikat_designs')->where('id',$id)->update(['batas_email_harian'=>$batas,'updated_at'=>now()]);
+    if (!$ubah && !DB::table('mitra_sertifikat_designs')->where('id',$id)->exists()) {
+      return response()->json(['value'=>'404','pesan'=>'Data mitra tidak ditemukan'],404);
+    }
+    return response()->json(['value'=>'200','pesan'=>$batas===null ? 'Batas mitra kembali mengikuti default' : 'Batas mitra diperbarui menjadi '.$batas.' email per hari']);
+  }
+
+  public function mitrasertifikatdesignget(Request $request){
+    $mitraId=(int)$request->input('mitra_id',0);
+    if (!$mitraId) $mitraId=$this->mitraIdDariMember($request->input('idmember',0));
+    if (!$mitraId) return response()->json(['value'=>'403','pesan'=>'Akun bukan mitra'], 403);
+    $d=$this->designSertifikatMitra($mitraId);
+    if (!$d) return response()->json(['value'=>'200','data'=>null]);
+    return response()->json(['value'=>'200','data'=>[
+      'id'=>$d->id,
+      'mitra_id'=>$d->mitra_id,
+      'logo_url'=>$d->logo_file ? url('assets/'.$d->logo_file) : null,
+      'latar_url'=>!empty($d->latar_file) ? url('assets/'.$d->latar_file) : null,
+      'logo_x'=>$d->logo_x!==null ? (float)$d->logo_x : null,
+      'logo_y'=>$d->logo_y!==null ? (float)$d->logo_y : null,
+      'logo_w'=>$d->logo_w!==null ? (float)$d->logo_w : null,
+      'nama_organisasi'=>$d->nama_organisasi,
+      'ucapan'=>$d->ucapan,
+      'status'=>$d->status,
+      'approved_at'=>$d->approved_at,
+    ]]);
+  }
+
+  public function mitrasertifikatdesignsimpan(Request $request){
+    $mitraId=$this->mitraIdDariMember($request->input('idmember',0));
+    if (!$mitraId) return response()->json(['value'=>'403','pesan'=>'Akun bukan mitra'], 403);
+    $nama=trim((string)$request->input('nama_organisasi',''));
+    $ucapan=trim((string)$request->input('ucapan',''));
+    if ($nama==='') return response()->json(['value'=>'400','pesan'=>'Nama organisasi wajib diisi'], 400);
+    if (mb_strlen($ucapan)>200) return response()->json(['value'=>'400','pesan'=>'Ucapan maksimal 200 karakter'], 400);
+    $file=$request->file('logo');
+    $logo=null;
+    if ($file) {
+      if (!$file->isValid()) return response()->json(['value'=>'400','pesan'=>'File logo tidak valid'], 400);
+      $ext=strtolower($file->getClientOriginalExtension());
+      if (!in_array($ext,['png','webp','jpg','jpeg'])) {
+        return response()->json(['value'=>'400','pesan'=>'Logo harus PNG/JPG/WebP'], 400);
+      }
+      if ($file->getSize()>2*1024*1024) {
+        return response()->json(['value'=>'400','pesan'=>'Ukuran logo maksimal 2MB'], 400);
+      }
+      $logo='mitralogo_'.$mitraId.'_'.time().'_'.substr(md5(uniqid('',true)),0,6).'.'.$ext;
+      $dest=base_path('public/assets');
+      if (!file_exists($dest)) mkdir($dest,0775,true);
+      $file->move($dest,$logo);
+    }
+    // Latar sertifikat khusus mitra (opsional): landscape rasio ±A4
+    // (828:585.6 ≈ 1,414), lebar minimal 1200 px, maks 3 MB.
+    $latar=null;
+    $fileLatar=$request->file('latar');
+    if ($fileLatar) {
+      if (!$fileLatar->isValid()) return response()->json(['value'=>'400','pesan'=>'File latar sertifikat tidak valid'], 400);
+      $extL=strtolower($fileLatar->getClientOriginalExtension());
+      if (!in_array($extL,['png','webp','jpg','jpeg'])) {
+        return response()->json(['value'=>'400','pesan'=>'Latar sertifikat harus PNG/JPG/WebP'], 400);
+      }
+      if ($fileLatar->getSize()>3*1024*1024) {
+        return response()->json(['value'=>'400','pesan'=>'Ukuran latar sertifikat maksimal 3MB'], 400);
+      }
+      $dim=@getimagesize($fileLatar->getRealPath());
+      if (!$dim || $dim[0]<1200) {
+        return response()->json(['value'=>'400','pesan'=>'Latar sertifikat minimal lebar 1200 px'], 400);
+      }
+      $rasio=$dim[0]/max(1,$dim[1]);
+      if ($rasio<1.34 || $rasio>1.49) {
+        return response()->json(['value'=>'400','pesan'=>'Latar sertifikat harus landscape dengan rasio A4 (mis. 3508×2480 atau 1754×1240 px)'], 400);
+      }
+      $latar='mitralatar_'.$mitraId.'_'.time().'_'.substr(md5(uniqid('',true)),0,6).'.'.$extL;
+      $destL=base_path('public/assets');
+      if (!file_exists($destL)) mkdir($destL,0775,true);
+      $fileLatar->move($destL,$latar);
+    }
+    // Posisi & lebar logo dalam persen lembar sertifikat (kiri-atas logo).
+    // Kosong = posisi bawaan (pojok kiri atas).
+    $logoX=null; $logoY=null; $logoW=null;
+    if ($request->filled('logo_x') && $request->filled('logo_y') && $request->filled('logo_w')) {
+      $logoW=max(4.0,min(40.0,(float)$request->input('logo_w')));
+      $logoX=max(0.0,min(100.0-$logoW,(float)$request->input('logo_x')));
+      $logoY=max(0.0,min(95.0,(float)$request->input('logo_y')));
+      $logoX=round($logoX,2); $logoY=round($logoY,2); $logoW=round($logoW,2);
+    }
+    $lama=$this->designSertifikatMitra($mitraId);
+    if ($lama && $lama->logo_file && !$logo && !$request->boolean('hapus_logo')) $logo=$lama->logo_file;
+    if ($lama && !empty($lama->latar_file) && !$latar && !$request->boolean('hapus_latar')) $latar=$lama->latar_file;
+    DB::table('mitra_sertifikat_designs')->updateOrInsert(
+      ['mitra_id'=>$mitraId],
+      [
+        'logo_file'=>$logo,
+        'latar_file'=>$latar,
+        'logo_x'=>$logoX,
+        'logo_y'=>$logoY,
+        'logo_w'=>$logoW,
+        'nama_organisasi'=>$nama,
+        'ucapan'=>$ucapan,
+        'status'=>'pending',
+        'approved_by'=>null,
+        'approved_at'=>null,
+        'updated_at'=>now(),
+        'created_at'=>$lama ? $lama->created_at : now(),
+      ]
+    );
+    return response()->json(['value'=>'200','pesan'=>'Desain tersimpan, menunggu persetujuan admin.']);
+  }
+
+  public function adminMitraSertifikatList(Request $request){
+    if (!$this->adminKeyValid($request)) return response()->json(['value'=>'403','pesan'=>'Forbidden'],403);
+    $rows=DB::table('mitra_sertifikat_designs as d')
+      ->leftJoin('mitra as m','m.id','=','d.mitra_id')
+      ->orderByDesc('d.id')
+      ->get([
+        'd.id','d.mitra_id','d.logo_file','d.latar_file','d.logo_x','d.logo_y','d.logo_w','d.nama_organisasi','d.ucapan','d.status',
+        'd.approved_at','d.created_at','m.nama as nama_mitra','d.batas_email_harian'
+      ]);
+    $terpakai=$this->emailMitraHariIni()->whereNotNull('mitra_id')
+      ->groupBy('mitra_id')->pluck(DB::raw('COUNT(*)'),'mitra_id');
+    $default=$this->batasEmailMitraDefault();
+    $rows=$rows->map(function($r) use ($terpakai){
+        $r->logo_url=$r->logo_file ? url('assets/'.$r->logo_file) : null;
+        $r->latar_url=$r->latar_file ? url('assets/'.$r->latar_file) : null;
+        $r->batas_email_harian=$r->batas_email_harian!==null ? (int)$r->batas_email_harian : null;
+        $r->email_hari_ini=(int)($terpakai[$r->mitra_id] ?? 0);
+        return $r;
+      });
+    return response()->json(['value'=>'200','data'=>$rows,'batas_default'=>$default]);
+  }
+
+  public function adminMitraSertifikatStatus(Request $request){
+    if (!$this->adminKeyValid($request)) return response()->json(['value'=>'403','pesan'=>'Forbidden'],403);
+    $id=(int)$request->input('id');
+    $status=(string)$request->input('status');
+    if (!$id || !in_array($status,['approved','rejected'],true)) {
+      return response()->json(['value'=>'400','pesan'=>'Parameter tidak valid'],400);
+    }
+    DB::table('mitra_sertifikat_designs')->where('id',$id)->update([
+      'status'=>$status,
+      'approved_by'=>(int)$request->input('iduser',0) ?: null,
+      'approved_at'=>$status==='approved' ? now() : null,
+      'updated_at'=>now(),
+    ]);
+    return response()->json(['value'=>'200','pesan'=>'Status diperbarui']);
+  }
+
+  public function mitrasertifikatkirim(Request $request){
+    $mitraId=$this->mitraIdDariMember($request->input('idmember',0));
+    if (!$mitraId) return response()->json(['value'=>'403','pesan'=>'Akun bukan mitra'],403);
+    $certnum=trim((string)$request->input('certnum'));
+    $to=trim((string)$request->input('to_email'));
+    $toName=trim((string)$request->input('to_name'));
+    $pesan=trim((string)$request->input('pesan'));
+    if ($certnum==='') return response()->json(['value'=>'400','pesan'=>'Pilih sertifikat'],400);
+    if (!filter_var($to,FILTER_VALIDATE_EMAIL)) return response()->json(['value'=>'400','pesan'=>'Email tujuan tidak valid'],400);
+    if ($pesan==='' || mb_strlen($pesan)>300) return response()->json(['value'=>'400','pesan'=>'Pesan wajib diisi, maksimal 300 karakter'],400);
+
+    // CC (opsional): maks 3 alamat, dipisah koma/titik koma/spasi.
+    $cc=[];
+    foreach (preg_split('/[\s,;]+/',trim((string)$request->input('cc')),-1,PREG_SPLIT_NO_EMPTY) as $alamat) {
+      if (!filter_var($alamat,FILTER_VALIDATE_EMAIL)) return response()->json(['value'=>'400','pesan'=>'Email CC tidak valid: '.$alamat],400);
+      $kecil=mb_strtolower($alamat);
+      if ($kecil===mb_strtolower($to) || isset($cc[$kecil])) continue;
+      $cc[$kecil]=$alamat;
+    }
+    if (count($cc)>3) return response()->json(['value'=>'400','pesan'=>'CC maksimal 3 alamat email'],400);
+    $cc=array_values($cc);
+
+    // Lampiran kartu ucapan versi mitra (opsional): JPG/PNG/PDF maks 5 MB.
+    // Tidak disimpan di server — hanya diteruskan sebagai lampiran email.
+    $lampiran=[];
+    $namaKartu=null;
+    if ($request->hasFile('kartu')) {
+      $f=$request->file('kartu');
+      if (!$f->isValid()) return response()->json(['value'=>'400','pesan'=>'File kartu ucapan gagal diunggah'],400);
+      if ($f->getSize()>5*1024*1024) return response()->json(['value'=>'400','pesan'=>'Kartu ucapan maksimal 5 MB'],400);
+      $ekstensi=['image/jpeg'=>'jpg','image/png'=>'png','application/pdf'=>'pdf'];
+      $mime=(string)$f->getMimeType();
+      if (!isset($ekstensi[$mime])) return response()->json(['value'=>'400','pesan'=>'Kartu ucapan harus berupa JPG, PNG, atau PDF'],400);
+      $dasar=pathinfo((string)$f->getClientOriginalName(),PATHINFO_FILENAME);
+      $dasar=trim(preg_replace('/[^A-Za-z0-9 ._-]+/','',$dasar));
+      $namaKartu=mb_substr($dasar!=='' ? $dasar : 'Kartu-Ucapan',0,80).'.'.$ekstensi[$mime];
+      $lampiran[]=['filename'=>$namaKartu,'content'=>base64_encode(file_get_contents($f->getRealPath()))];
+    }
+
+    $adopsi=Dataadopsi::where('certnum',$certnum)->first();
+    if (!$adopsi) return response()->json(['value'=>'404','pesan'=>'Sertifikat tidak ditemukan'],404);
+    $programMitra=$adopsi->program_id ? ProgramMitra::where('id',$adopsi->program_id)->value('mitra_id') : null;
+    $pemilik=(int)($adopsi->mitra_id ?: $programMitra);
+    if ($pemilik!==$mitraId) return response()->json(['value'=>'403','pesan'=>'Sertifikat bukan milik mitra Anda'],403);
+
+    $design=$this->designSertifikatMitra($mitraId);
+    if (!$design || $design->status!=='approved') {
+      return response()->json(['value'=>'403','pesan'=>'Desain sertifikat belum disetujui admin'],403);
+    }
+
+    $kuota=$this->kuotaEmailMitra($mitraId);
+    if ($kuota['sisa']<=0) {
+      return response()->json(['value'=>'429','pesan'=>'Batas '.$kuota['batas'].' email per hari tercapai','kuota'=>$kuota],429);
+    }
+
+    $member=Member::find((int)$request->input('idmember',0));
+    $organisasi=$design->nama_organisasi ?: ($member ? $member->name : 'Mitra');
+    $link=rtrim((string)env('WEB_URL','https://pohonasuh.io'),'/').'/sertifikat/'.str_replace('%2F','/',rawurlencode($certnum));
+    $isi='Halo '.e($toName ?: 'Bapak/Ibu').',<br><br>'
+      .'Bersama ini kami sampaikan sertifikat adopsi pohon dari '.e($organisasi).'.<br><br>'
+      .(trim((string)$design->ucapan)!=='' ? '<em>'.nl2br(e($design->ucapan)).'</em><br><br>' : '')
+      .'<strong>Pesan kami:</strong><br>'.nl2br(e($pesan))
+      .($namaKartu ? '<br><br>📎 Kartu ucapan dari '.e($organisasi).' kami lampirkan pada email ini.' : '');
+    $html=$this->templateEmail(
+      'Sertifikat Adopsi dari '.$organisasi,
+      $isi,
+      'Lihat Sertifikat',
+      $link,
+      'Email ini dikirim oleh '.$organisasi.' melalui Pohon Asuh. Balas email ini untuk menghubungi mereka.'
+    );
+    $terkirim=$this->kirimEmailResend($to,'Sertifikat Adopsi dari '.$organisasi.' — Pohon Asuh',$html,$member ? $member->emaile : null,$lampiran,$cc);
+    if (!$terkirim) return response()->json(['value'=>'500','pesan'=>'Email gagal dikirim'],500);
+
+    // Email sudah terkirim — kegagalan mencatat log tidak boleh membuat
+    // pengiriman dilaporkan gagal ke mitra.
+    try {
+      DB::table('audit_logs')->insert([
+        'user_id'=>(int)$request->input('idmember',0),
+        'user_name'=>$member ? $member->name : 'mitra',
+        'role'=>'mitra',
+        'method'=>'POST',
+        'endpoint'=>'mitra/sertifikat/kirim',
+        'ip'=>$request->ip(),
+        'status'=>200,
+        'mitra_id'=>$mitraId,
+        'created_at'=>now(),
+        'updated_at'=>now(),
+        'keterangan'=>'Kirim sertifikat '.$certnum.' ke '.$to.(!empty($cc) ? ' (CC: '.implode(', ',$cc).')' : '').($namaKartu ? ' (lampiran kartu ucapan: '.$namaKartu.')' : ''),
+      ]);
+    } catch (\Throwable $e) {
+      Log::error('Audit kirim sertifikat gagal: '.$e->getMessage());
+    }
+    return response()->json(['value'=>'200','pesan'=>'Sertifikat terkirim ke '.$to.(!empty($cc) ? ' (CC '.implode(', ',$cc).')' : '').($namaKartu ? ' beserta kartu ucapan' : ''),'sisa'=>max(0,$kuota['sisa']-1)]);
+  }
+
+  public function sertifikatfileget(Request $request){
+    $certnum=trim((string)$request->input('certnum'));
+    if ($certnum==='') return response()->json(['value'=>'400','pesan'=>'certnum wajib'],400);
+    $row=DB::table('sertifikat_files')->where('certnum',$certnum)->first();
+    if (!$row) return response()->json(['value'=>'200','data'=>null]);
+    return response()->json(['value'=>'200','data'=>[
+      'certnum'=>$row->certnum,
+      'desa'=>$row->desa,
+      'tahun'=>$row->tahun,
+      'jpg'=>$row->file_jpg,
+      'pdf'=>$row->file_pdf,
+    ]]);
+  }
+
   public function tambahblog(Request $request){
     $name = trim((string)$request->input('name'));
     $deskripsi = trim((string)$request->input('deskripsi'));
@@ -6057,6 +7210,9 @@ public function confirmasipembayaran(Request $request){
     $s->judul = $judul;
     $s->deskripsi = $deskripsi;
     $s->gambar = $gambar; // filename polos di public/assets (pola sama dgn blog)
+    $s->button_label = trim((string)$request->input('button_label', '')) ?: null;
+    $s->button_url = trim((string)$request->input('button_url', '')) ?: null;
+    $s->button_aktif = (int)$request->input('button_aktif', 0) === 1 ? 1 : 0;
     $s->save();
     return response()->json(['value' => '200', 'pesan' => 'Success', 'id' => $s->id]);
   }
@@ -6069,6 +7225,9 @@ public function confirmasipembayaran(Request $request){
     if ($request->filled('judul')) $s->judul = trim((string)$request->input('judul'));
     if ($request->filled('deskripsi')) $s->deskripsi = trim((string)$request->input('deskripsi'));
     if ($request->filled('gambar')) $s->gambar = trim((string)$request->input('gambar'));
+    if ($request->has('button_label')) $s->button_label = trim((string)$request->input('button_label')) ?: null;
+    if ($request->has('button_url')) $s->button_url = trim((string)$request->input('button_url')) ?: null;
+    if ($request->has('button_aktif')) $s->button_aktif = (int)$request->input('button_aktif') === 1 ? 1 : 0;
     $s->save();
     return response()->json(['value' => '200', 'pesan' => 'Success']);
   }
@@ -6581,7 +7740,7 @@ public function confirmasipembayaran(Request $request){
       if ($err) return $err;
     }
 
-    $q = Pohon::where('desa', $desa);
+    $q = Pohon::whereIn('desa', $this->variasiDesa($desa));
     if ($beku === 'yes') {
       $q->where('adopted', 'available');
     }
@@ -6608,6 +7767,37 @@ public function confirmasipembayaran(Request $request){
     return Desa::where('admin_desa', $idmember)->pluck('nama');
   }
 
+  // Kolom data_pohon.desa berisi desa.nama ATAU desa.label (mis. "Rantau
+  // Kermas" vs "rantaukermas"). Semua bentuk nama satu desa dikumpulkan agar
+  // pencocokan tidak bergantung pada bentuk yang tersimpan.
+  private function kunciDesa($v){
+    return preg_replace('/[^a-z0-9]/', '', strtolower(trim((string) $v)));
+  }
+
+  private function variasiDesa($desa){
+    $desa = trim((string) $desa);
+    $kunci = $this->kunciDesa($desa);
+    $hasil = [$desa];
+    if ($kunci !== '') {
+      foreach (Desa::select('nama', 'label')->get() as $d) {
+        if ($this->kunciDesa($d->nama) === $kunci || $this->kunciDesa($d->label) === $kunci) {
+          $hasil[] = trim((string) $d->nama);
+          $hasil[] = trim((string) $d->label);
+        }
+      }
+    }
+    return array_values(array_unique(array_filter($hasil, fn ($x) => $x !== '')));
+  }
+
+  private function samaDesa($nilai, array $variasi){
+    $k = $this->kunciDesa($nilai);
+    if ($k === '') return false;
+    foreach ($variasi as $v) {
+      if ($this->kunciDesa($v) === $k) return true;
+    }
+    return false;
+  }
+
   private function adminUtamaIds(){
     return Member::where('admin', 1)->pluck('id');
   }
@@ -6617,15 +7807,16 @@ public function confirmasipembayaran(Request $request){
   private function jalankanPembekuan($tipe, $desa, $csv, $alasan, $sampai){
     $jumlah = 0;
     $dilewati = 0;
+    $variasi = $this->variasiDesa($desa);
     if ($tipe === 'desa') {
-      $jumlah = (int) Pohon::where('desa', $desa)->where('adopted', 'available')
+      $jumlah = (int) Pohon::whereIn('desa', $variasi)->where('adopted', 'available')
         ->update(['beku' => 'yes', 'beku_alasan' => $alasan, 'beku_sampai' => $sampai]);
       return [$jumlah, $dilewati];
     }
     $codes = array_values(array_unique(array_filter(array_map('trim', explode(',', (string) $csv)))));
     foreach ($codes as $code) {
       $p = Pohon::where('idpohon', $code)->first();
-      if (!$p || $p->adopted !== 'available' || $p->desa !== $desa) { $dilewati++; continue; }
+      if (!$p || $p->adopted !== 'available' || !$this->samaDesa($p->desa, $variasi)) { $dilewati++; continue; }
       $p->beku = 'yes';
       $p->beku_alasan = $alasan;
       $p->beku_sampai = $sampai;
@@ -6651,9 +7842,13 @@ public function confirmasipembayaran(Request $request){
     if ($desasSaya->isEmpty()) {
       return response()->json(['value' => '403', 'pesan' => 'Anda belum ditugaskan mengelola desa'], 403);
     }
-    if ($desa === '' || !$desasSaya->contains($desa)) {
+    $variasi = $this->variasiDesa($desa);
+    $desaKelola = $desa === '' ? null : $desasSaya->first(fn ($d) => $this->samaDesa($d, $variasi));
+    if ($desaKelola === null) {
       return response()->json(['value' => '403', 'pesan' => 'Desa bukan dalam pengelolaan Anda'], 403);
     }
+    // Simpan dengan nama resmi (desa.nama) apa pun bentuk yang dikirim.
+    $desa = $desaKelola;
     if ($alasan === '') {
       return response()->json(['value' => '400', 'pesan' => 'Alasan pembekuan wajib diisi'], 400);
     }
@@ -6669,7 +7864,7 @@ public function confirmasipembayaran(Request $request){
       }
       foreach ($codes as $code) {
         $p = Pohon::where('idpohon', $code)->first();
-        if (!$p || $p->desa !== $desa) {
+        if (!$p || !$this->samaDesa($p->desa, $variasi)) {
           return response()->json(['value' => '404', 'pesan' => "Pohon {$code} tidak ada di desa ini"], 404);
         }
         if ($p->adopted !== 'available') {
@@ -6680,7 +7875,7 @@ public function confirmasipembayaran(Request $request){
     }
 
     // Tolak pengajuan ganda untuk desa yang sama yang masih menunggu.
-    $duplikat = PengajuanBeku::where('desa', $desa)
+    $duplikat = PengajuanBeku::whereIn('desa', $variasi)
       ->where('status', 'menunggu')
       ->when($tipe === 'pohon', function ($q) use ($csv) {
         $q->where(function ($qq) use ($csv) {
@@ -7180,6 +8375,61 @@ public function confirmasipembayaran(Request $request){
     return response()->json($generik);
   }
 
+  // ===== 2FA login untuk admin/mitra (OTP email, jenis login2fa) =====
+  public function kirimotplogin(Request $request){
+    $emaile = strtolower(trim((string)$request->input('emaile')));
+    if (!filter_var($emaile, FILTER_VALIDATE_EMAIL)) {
+      return response()->json(['value' => '0', 'pesan' => 'Email tidak valid']);
+    }
+    $m = Member::where('emaile', $emaile)->first();
+    if (!$m) {
+      return response()->json(['value' => '0', 'pesan' => 'Akun tidak ditemukan']);
+    }
+    $akhir = DB::table('email_tokens')->where(['email' => $emaile, 'jenis' => 'login2fa'])->max('created_at');
+    if ($akhir && strtotime((string)$akhir) > time() - 60) {
+      return response()->json(['value' => '1', 'pesan' => 'Kode sudah dikirim, tunggu sebentar sebelum meminta ulang.']);
+    }
+    $kode = $this->buatOtpReset($emaile, 'login2fa');
+    $this->kirimEmailResend(
+      $emaile,
+      'Kode Verifikasi Login — Pohon Asuh',
+      $this->templateEmailOtp(
+        'Verifikasi Login 2 Langkah',
+        'Halo '.htmlspecialchars((string)$m->name, ENT_QUOTES, 'UTF-8').', masukkan kode berikut untuk menyelesaikan proses login Anda.',
+        $kode,
+        'Kode berlaku 10 menit, hanya bisa dipakai sekali, dan maksimal 5 kali percobaan salah. Jangan bagikan kode ini kepada siapa pun.'
+      )
+    );
+    return response()->json(['value' => '1', 'pesan' => 'Kode OTP telah dikirim ke email Anda']);
+  }
+
+  public function verifikasiotplogin(Request $request){
+    $emaile = strtolower(trim((string)$request->input('emaile', '')));
+    $kode = trim((string)$request->input('kode', ''));
+    if (!filter_var($emaile, FILTER_VALIDATE_EMAIL) || !preg_match('/^[0-9]{6}$/', $kode)) {
+      return response()->json(['value' => '0', 'pesan' => 'Kode tidak valid']);
+    }
+    $row = DB::table('email_tokens')->where(['email' => $emaile, 'jenis' => 'login2fa'])->first();
+    if (!$row) {
+      return response()->json(['value' => '0', 'pesan' => 'Kode tidak dikenal atau sudah dipakai — minta kode baru']);
+    }
+    if (strtotime((string)$row->created_at) < time() - 600) {
+      DB::table('email_tokens')->where('id', $row->id)->delete();
+      return response()->json(['value' => '0', 'pesan' => 'Kode kedaluwarsa — minta kode baru']);
+    }
+    if ((int)$row->attempts >= 5) {
+      DB::table('email_tokens')->where('id', $row->id)->delete();
+      return response()->json(['value' => '0', 'pesan' => 'Terlalu banyak percobaan salah — minta kode baru']);
+    }
+    $hash = hash('sha256', $emaile . '|login2fa|' . $kode . '|' . env('APP_KEY'));
+    if (!hash_equals((string)$row->token_hash, $hash)) {
+      DB::table('email_tokens')->where('id', $row->id)->increment('attempts');
+      return response()->json(['value' => '0', 'pesan' => 'Kode OTP salah']);
+    }
+    DB::table('email_tokens')->where('id', $row->id)->delete();
+    return response()->json(['value' => '1', 'pesan' => 'Verifikasi berhasil']);
+  }
+
   // Set kata sandi baru dengan OTP: {emaile, kode, passe}. Kode salah maksimal
   // 5x (token dihapus setelahnya), kedaluwarsa 10 menit, sekali pakai.
   public function resetpassword(Request $request){
@@ -7239,12 +8489,57 @@ public function confirmasipembayaran(Request $request){
 
 
 
+  private function loginLockCek($kunci){
+    $row=DB::table('login_attempts')->where('kunci',$kunci)->first();
+    if (!$row || !$row->locked_until) return null;
+    $sisa=strtotime((string)$row->locked_until)-time();
+    if ($sisa>0) {
+      $menit=max(1,(int)ceil($sisa/60));
+      return response()->json([
+        'message'=>'Terlalu banyak percobaan login. Coba lagi dalam '.$menit.' menit.',
+        'value'=>'205',
+      ], 429);
+    }
+    DB::table('login_attempts')->where('kunci',$kunci)->update(['locked_until'=>null,'attempts'=>0]);
+    return null;
+  }
+
+  private function loginLockGagal($kunci){
+    $row=DB::table('login_attempts')->where('kunci',$kunci)->first();
+    $attempts=$row ? (int)$row->attempts+1 : 1;
+    $locked=false;
+    $pesan='User Name & Password not Matchs';
+    if ($attempts>=3) {
+      $locked=true;
+      DB::table('login_attempts')->updateOrInsert(
+        ['kunci'=>$kunci],
+        ['attempts'=>0,'locked_until'=>now()->addMinutes(5),'updated_at'=>now(),'created_at'=>$row ? $row->created_at : now()]
+      );
+      $pesan='Terlalu banyak percobaan login. Coba lagi dalam 5 menit.';
+    } else {
+      DB::table('login_attempts')->updateOrInsert(
+        ['kunci'=>$kunci],
+        ['attempts'=>$attempts,'locked_until'=>null,'updated_at'=>now(),'created_at'=>$row ? $row->created_at : now()]
+      );
+    }
+    return response()->json(['message'=>$pesan,'value'=>'205'], $locked ? 429 : 200);
+  }
+
+  private function loginLockBersih($kunci){
+    DB::table('login_attempts')->where('kunci',$kunci)->update(['attempts'=>0,'locked_until'=>null]);
+  }
+
   public function loginuser(Request $request){
-    Log::info(request()->all());
     $email=$request->input('emaile');
     $password=$request->input('passe');
     $id_token=$request->input('id_token');
     $buatpassword =md5( sha1($request->input('passe')) );
+    // Akun hasil migrasi lama ada yang menyimpan md5(password) polos,
+    // bukan md5(sha1(password)). Terima keduanya agar tidak perlu reset massal.
+    $passwordLama = md5((string)$password);
+    $kunciLogin = strtolower(trim((string)$email));
+    if ($kunciLogin === '') $kunciLogin = 'unknown';
+    if ($lockRes = $this->loginLockCek($kunciLogin)) return $lockRes;
 
 
     $ceklogin=Member::where('emaile',$email)
@@ -7268,16 +8563,10 @@ public function confirmasipembayaran(Request $request){
                       if($ceklogin){
                     
                   
-          if($buatpassword != $ceklogin->passe){
-                            return response()->json(
-                          [
-                            'message'=> 'User Name & Password not Matchs',
-                            
-                            'value'=>"205",
-                              
-                          ]
-                          );
+          if(!hash_equals($buatpassword, (string)$ceklogin->passe) && !hash_equals($passwordLama, (string)$ceklogin->passe)){
+                            return $this->loginLockGagal($kunciLogin);
                         }else{
+                            $this->loginLockBersih($kunciLogin);
                             // Gerbang verifikasi email: dicek setelah password
                             // cocok agar tidak membocorkan status akun.
                             if ($ceklogin->confirmed !== 'yes') {
@@ -7340,16 +8629,10 @@ public function confirmasipembayaran(Request $request){
                     
                     if($ceklogin){
                      
-                           if($buatpassword != $ceklogin->passe){
-                            return response()->json(
-                          [
-                            'message'=> 'User Name & Password not Matchs',
-                            
-                            'value'=>"205",
-                              
-                          ]
-                          );
+                           if(!hash_equals($buatpassword, (string)$ceklogin->passe) && !hash_equals($passwordLama, (string)$ceklogin->passe)){
+                            return $this->loginLockGagal($kunciLogin);
                         }else{
+                            $this->loginLockBersih($kunciLogin);
                             // Gerbang verifikasi email: dicek setelah password
                             // cocok agar tidak membocorkan status akun.
                             if ($ceklogin->confirmed !== 'yes') {
@@ -7514,6 +8797,7 @@ public function confirmasipembayaran(Request $request){
             ->leftJoin(DB::raw('(SELECT idpohon, MIN(id) AS pid FROM data_pohon GROUP BY idpohon) pmin'), 'pmin.idpohon', '=', 'a.idpohon')
             ->leftJoin('data_pohon as p', 'p.id', '=', 'pmin.pid')
             ->where('c.confirmation', 'yes')
+            ->orderByDesc('a.tgl_adopt')
             ->orderByDesc('a.id')
             ->limit(20)
             ->get([
@@ -9360,8 +10644,11 @@ public function confirmasipembayaran(Request $request){
     $id = (int) $request->input('id');
     $p = ProgramMitra::find($id);
     if (!$p) return response()->json(['value'=>'404','pesan'=>'Program tidak ditemukan'], 404);
-    if (\App\Models\Dataadopsi::where('program_id', $id)->exists() || DB::table('mitra_hold_request')->where('program_id', $id)->exists()) {
-      return response()->json(['value'=>'409','pesan'=>'Program masih memiliki adopsi/request terkait'], 409);
+    if (\App\Models\Dataadopsi::where('program_id', $id)->exists() || DB::table('mitra_hold_request')->where('program_id', $id)->whereIn('status', ['pending', 'approved'])->exists()) {
+      // Hanya request yang masih berjalan (pending/approved) yang menghalangi.
+      // Request selesai (cancelled/rejected/dihapus) tetap disimpan sebagai
+      // riwayat; pemakaian program_id-nya memakai leftJoin/find() yang aman.
+      return response()->json(['value'=>'409','pesan'=>'Program masih memiliki adopsi atau request pohon yang aktif'], 409);
     }
     $p->delete();
     return response()->json(['value'=>'200','pesan'=>'Program dihapus']);
@@ -10746,6 +12033,7 @@ public function confirmasipembayaran(Request $request){
   private function labelAksiAudit($endpoint, $method = 'POST')
   {
     $map = [
+      'koreksi-manual' => 'Koreksi data oleh admin',
       'tambahprogrammitra' => 'Menambah program mitra',
       'editprogrammitra' => 'Mengubah program mitra',
       'hapusprogrammitra' => 'Menghapus program mitra',
@@ -10790,6 +12078,353 @@ public function confirmasipembayaran(Request $request){
     return strtoupper((string) $method) === 'DELETE' ? 'Menghapus data' : 'Menyimpan perubahan';
   }
 
+
+  // ===================== Daftar invoice & penghapusan 2 admin =====================
+  // Penghapusan invoice wajib diajukan satu admin lalu disetujui admin LAIN.
+  // Semua endpoint memerlukan header X-Admin-Key (dipanggil server frontend).
+  // Keterangan rinci dititipkan ke middleware AuditLog via request attributes.
+
+  private function cekKunciAdmin(Request $request){
+    $k = env('ADMIN_API_KEY','');
+    if ($k === '' || !hash_equals($k, (string) $request->header('X-Admin-Key',''))) {
+      return response()->json(['value'=>'403','pesan'=>'Forbidden'], 403);
+    }
+    return null;
+  }
+
+  private function adminAktif($id){
+    $id = (int) $id;
+    if ($id <= 0) return null;
+    $m = Member::find($id);
+    if (!$m || (int) $m->admin !== 1 || (int) ($m->aktif ?? 1) !== 1) return null;
+    return $m;
+  }
+
+  private function catatAuditRinci(Request $request, $keterangan, $detail = null, $mitraId = null){
+    $request->attributes->set('audit_keterangan', $keterangan);
+    if ($detail !== null) $request->attributes->set('audit_detail', $detail);
+    if ($mitraId) $request->attributes->set('audit_mitra_id', (int) $mitraId);
+  }
+
+  // Ringkasan invoice + daftar penghalang penghapusan.
+  private function ringkasanInvoice($invoice){
+    $conf = DB::table('confirmation')->where('invoice', $invoice)->orderBy('id')->first();
+    if (!$conf) return null;
+    $rows = DB::table('data_adopsi as d')
+      ->leftJoin('data_pohon as p', 'p.idpohon', '=', 'd.idpohon')
+      ->where('d.invoice', $invoice)
+      ->orderBy('d.id')
+      ->get(['d.id','d.idpohon','d.nama','d.nama_sertifikat','d.email','d.price','d.dur','d.desa','d.certnum',
+             'd.proses','d.mitra_id','d.program_id','d.pesanan_id','d.tgl_adopt','d.tgl_exp','p.localname','p.adopted']);
+    $ids = $rows->pluck('id')->all();
+    $mitraId = (int) ($rows->pluck('mitra_id')->filter()->first() ?? 0);
+    $mitraNama = $mitraId ? DB::table('mitra')->where('id', $mitraId)->value('nama') : null;
+
+    $penghalang = [];
+    if ($ids) {
+      $tagging = DB::table('foto_tagging')->whereIn('idadopsi', $ids)->count();
+      if ($tagging) $penghalang[] = "Sudah ada {$tagging} foto tagging lapangan untuk pohon di invoice ini.";
+      $btor = DB::table('btor_order')->whereIn('idadopsi', $ids)->count();
+      if ($btor) $penghalang[] = "Pohon di invoice ini sudah masuk {$btor} laporan BTOR.";
+      $bayarTag = DB::table('pembayaran_tagging')->whereIn('idadopsi', $ids)->count();
+      if ($bayarTag) $penghalang[] = "Sudah ada {$bayarTag} catatan pembayaran tagging petugas.";
+      $siapTagging = $rows->filter(fn($r) => (int) $r->proses >= 2)->count();
+      if ($siapTagging) $penghalang[] = "{$siapTagging} pohon sudah masuk tahap tagging/terverifikasi lapangan.";
+    }
+    $dp = DB::table('pembayaran')->where('invoice', $invoice)->count();
+    if ($dp) $penghalang[] = "Invoice ini terkait {$dp} pembayaran DP mitra.";
+
+    return [
+      'invoice' => $invoice,
+      'confirmation' => (array) $conf,
+      'mitra_id' => $mitraId ?: null,
+      'mitra_nama' => $mitraNama,
+      'adopsi' => $rows->map(fn($r) => (array) $r)->all(),
+      'jumlah_pohon' => count($ids),
+      'total' => (int) $conf->price,
+      'penghalang' => $penghalang,
+    ];
+  }
+
+  public function admininvoicelist(Request $request){
+    if ($r = $this->cekKunciAdmin($request)) return $r;
+    $q = trim((string) $request->query('q', ''));
+    $status = trim((string) $request->query('status', ''));
+    $jenis = trim((string) $request->query('jenis', ''));
+    $perPage = min(100, max(10, (int) $request->query('per_page', 25)));
+
+    $query = DB::table('confirmation as c')
+      ->select('c.id','c.invoice','c.name','c.email','c.methode','c.price','c.jml_pohon','c.tanggal','c.tgl_pesan','c.confirmation','c.created_at')
+      ->selectRaw('(SELECT COUNT(*) FROM data_adopsi d WHERE d.invoice = c.invoice) AS jml_adopsi')
+      ->selectRaw('(SELECT MAX(d.mitra_id) FROM data_adopsi d WHERE d.invoice = c.invoice) AS mitra_id')
+      ->selectRaw("(SELECT ph.id FROM pengajuan_hapus_invoice ph WHERE ph.invoice = c.invoice AND ph.status = 'menunggu' LIMIT 1) AS pengajuan_id")
+      ->orderByDesc('c.id');
+    if ($q !== '') {
+      $query->where(function ($w) use ($q) {
+        $w->where('c.invoice', 'like', "%{$q}%")
+          ->orWhere('c.name', 'like', "%{$q}%")
+          ->orWhere('c.email', 'like', "%{$q}%")
+          ->orWhereExists(function ($e) use ($q) {
+            $e->from('data_adopsi as d')->whereColumn('d.invoice', 'c.invoice')
+              ->where(function ($x) use ($q) {
+                $x->where('d.idpohon', 'like', "%{$q}%")->orWhere('d.nama', 'like', "%{$q}%")->orWhere('d.certnum', 'like', "%{$q}%");
+              });
+          });
+      });
+    }
+    if ($status === 'lunas') $query->where('c.confirmation', 'yes');
+    elseif ($status === 'batal') $query->where('c.confirmation', 'cancel');
+    elseif ($status === 'menunggu') $query->whereNotIn('c.confirmation', ['yes','cancel']);
+    if ($jenis === 'mitra') $query->where('c.methode', 'Mitra');
+    elseif ($jenis === 'donor') $query->where('c.methode', '<>', 'Mitra');
+
+    $rows = $query->paginate($perPage);
+    $mitraIds = collect($rows->items())->pluck('mitra_id')->filter()->unique()->all();
+    $namaMitra = $mitraIds ? DB::table('mitra')->whereIn('id', $mitraIds)->pluck('nama', 'id') : collect();
+    $items = array_map(function ($r) use ($namaMitra) {
+      $a = (array) $r;
+      $a['mitra_nama'] = $a['mitra_id'] ? ($namaMitra[$a['mitra_id']] ?? null) : null;
+      return $a;
+    }, $rows->items());
+    $menunggu = DB::table('pengajuan_hapus_invoice')->where('status', 'menunggu')->count();
+    return response()->json(['value'=>'200','data'=>$items,'total'=>$rows->total(),'page'=>$rows->currentPage(),'per_page'=>$perPage,'pengajuan_menunggu'=>$menunggu]);
+  }
+
+  public function admininvoicedetail(Request $request){
+    if ($r = $this->cekKunciAdmin($request)) return $r;
+    $invoice = trim((string) $request->query('invoice', ''));
+    if ($invoice !== '' && $invoice[0] !== '#') $invoice = '#'.$invoice;
+    $ring = $this->ringkasanInvoice($invoice);
+    $riwayat = DB::table('pengajuan_hapus_invoice')->where('invoice', $invoice)->orderByDesc('id')
+      ->get(['id','invoice','alasan','diajukan_oleh','diajukan_nama','status','diputus_oleh','diputus_nama','diputus_at','catatan_putusan','created_at']);
+    if (!$ring && $riwayat->isEmpty()) return response()->json(['value'=>'404','pesan'=>'Invoice tidak ditemukan'], 404);
+    return response()->json(['value'=>'200','data'=>$ring,'riwayat'=>$riwayat]);
+  }
+
+  public function ajukanhapusinvoice(Request $request){
+    if ($r = $this->cekKunciAdmin($request)) return $r;
+    $admin = $this->adminAktif($request->input('idadmin'));
+    if (!$admin) return response()->json(['value'=>'403','pesan'=>'Hanya admin aktif yang dapat mengajukan'], 403);
+    $invoice = trim((string) $request->input('invoice'));
+    if ($invoice !== '' && $invoice[0] !== '#') $invoice = '#'.$invoice;
+    $alasan = trim((string) $request->input('alasan'));
+    if (mb_strlen($alasan) < 10) return response()->json(['value'=>'400','pesan'=>'Alasan wajib diisi minimal 10 karakter'], 400);
+    $alasan = mb_substr($alasan, 0, 2000);
+
+    $ring = $this->ringkasanInvoice($invoice);
+    if (!$ring) return response()->json(['value'=>'404','pesan'=>'Invoice tidak ditemukan'], 404);
+    if ($ring['penghalang']) {
+      return response()->json(['value'=>'400','pesan'=>'Invoice tidak bisa dihapus lewat menu ini: '.implode(' ', $ring['penghalang'])], 400);
+    }
+    if (DB::table('pengajuan_hapus_invoice')->where('invoice', $invoice)->where('status', 'menunggu')->exists()) {
+      return response()->json(['value'=>'400','pesan'=>'Sudah ada pengajuan penghapusan yang menunggu untuk invoice ini'], 400);
+    }
+
+    $id = DB::table('pengajuan_hapus_invoice')->insertGetId([
+      'invoice' => $invoice,
+      'confirmation_id' => $ring['confirmation']['id'] ?? null,
+      'alasan' => $alasan,
+      'diajukan_oleh' => $admin->id,
+      'diajukan_nama' => $admin->name,
+      'status' => 'menunggu',
+      'ringkasan' => json_encode($ring, JSON_UNESCAPED_UNICODE),
+      'mitra_id' => $ring['mitra_id'],
+      'created_at' => now(),
+      'updated_at' => now(),
+    ]);
+    $pemilik = $ring['mitra_nama'] ?: ($ring['confirmation']['name'] ?? '-');
+    $this->catatAuditRinci($request,
+      "Mengajukan penghapusan invoice {$invoice} ({$pemilik}), {$ring['jumlah_pohon']} pohon, total Rp ".number_format($ring['total'], 0, ',', '.').". Alasan: {$alasan}. Menunggu persetujuan admin lain (pengajuan #{$id}).",
+      ['pengajuan_id' => $id, 'ringkasan' => $ring]);
+    return response()->json(['value'=>'200','pesan'=>'Pengajuan penghapusan terkirim. Menunggu persetujuan admin lain.','id'=>$id]);
+  }
+
+  public function batalkanpengajuanhapus(Request $request){
+    if ($r = $this->cekKunciAdmin($request)) return $r;
+    $admin = $this->adminAktif($request->input('idadmin'));
+    if (!$admin) return response()->json(['value'=>'403','pesan'=>'Hanya admin aktif'], 403);
+    $p = DB::table('pengajuan_hapus_invoice')->where('id', (int) $request->input('id'))->first();
+    if (!$p) return response()->json(['value'=>'404','pesan'=>'Pengajuan tidak ditemukan'], 404);
+    if ($p->status !== 'menunggu') return response()->json(['value'=>'400','pesan'=>'Pengajuan sudah diputuskan'], 400);
+    if ((int) $p->diajukan_oleh !== (int) $admin->id) return response()->json(['value'=>'403','pesan'=>'Hanya pengaju yang dapat membatalkan pengajuannya'], 403);
+    DB::table('pengajuan_hapus_invoice')->where('id', $p->id)->update([
+      'status' => 'dibatalkan', 'diputus_oleh' => $admin->id, 'diputus_nama' => $admin->name, 'diputus_at' => now(), 'updated_at' => now(),
+    ]);
+    $this->catatAuditRinci($request, "Membatalkan pengajuan penghapusan invoice {$p->invoice} (pengajuan #{$p->id}).", ['pengajuan_id' => $p->id]);
+    return response()->json(['value'=>'200','pesan'=>'Pengajuan dibatalkan']);
+  }
+
+  public function putuskanhapusinvoice(Request $request){
+    if ($r = $this->cekKunciAdmin($request)) return $r;
+    $admin = $this->adminAktif($request->input('idadmin'));
+    if (!$admin) return response()->json(['value'=>'403','pesan'=>'Hanya admin aktif yang dapat memutuskan'], 403);
+    $keputusan = (string) $request->input('keputusan');
+    if (!in_array($keputusan, ['setuju', 'tolak'], true)) return response()->json(['value'=>'400','pesan'=>'Keputusan tidak valid'], 400);
+    $catatan = mb_substr(trim((string) $request->input('catatan')), 0, 2000);
+    if ($keputusan === 'tolak' && mb_strlen($catatan) < 5) return response()->json(['value'=>'400','pesan'=>'Alasan penolakan wajib diisi'], 400);
+
+    $lock = DB::selectOne("SELECT GET_LOCK('hapus_invoice', 10) AS l");
+    if (!$lock || !(int) $lock->l) return response()->json(['value'=>'409','pesan'=>'Sistem sibuk, coba lagi'], 409);
+    try {
+      $p = DB::table('pengajuan_hapus_invoice')->where('id', (int) $request->input('id'))->first();
+      if (!$p) return response()->json(['value'=>'404','pesan'=>'Pengajuan tidak ditemukan'], 404);
+      if ($p->status !== 'menunggu') return response()->json(['value'=>'400','pesan'=>'Pengajuan sudah diputuskan sebelumnya'], 400);
+      if ((int) $p->diajukan_oleh === (int) $admin->id) {
+        return response()->json(['value'=>'403','pesan'=>'Pengaju tidak boleh memutuskan pengajuannya sendiri. Minta admin lain untuk menyetujui.'], 403);
+      }
+
+      if ($keputusan === 'tolak') {
+        DB::table('pengajuan_hapus_invoice')->where('id', $p->id)->update([
+          'status' => 'ditolak', 'diputus_oleh' => $admin->id, 'diputus_nama' => $admin->name, 'diputus_at' => now(),
+          'catatan_putusan' => $catatan, 'updated_at' => now(),
+        ]);
+        $this->catatAuditRinci($request,
+          "Menolak pengajuan penghapusan invoice {$p->invoice} dari {$p->diajukan_nama} (pengajuan #{$p->id}). Alasan penolakan: {$catatan}.",
+          ['pengajuan_id' => $p->id]);
+        return response()->json(['value'=>'200','pesan'=>'Pengajuan ditolak. Invoice tidak diubah.']);
+      }
+
+      $invoice = $p->invoice;
+      $ring = $this->ringkasanInvoice($invoice);
+      if (!$ring) return response()->json(['value'=>'404','pesan'=>'Invoice sudah tidak ada'], 404);
+      if ($ring['penghalang']) {
+        return response()->json(['value'=>'400','pesan'=>'Invoice tidak bisa dihapus: '.implode(' ', $ring['penghalang'])], 400);
+      }
+
+      $hasil = DB::transaction(function () use ($invoice, $ring, $p, $admin, $catatan) {
+        $adopsi = DB::table('data_adopsi')->where('invoice', $invoice)->lockForUpdate()->get();
+        $ids = $adopsi->pluck('id')->all();
+        $pohonIds = $adopsi->pluck('idpohon')->filter()->unique()->values()->all();
+        $pesananIds = $adopsi->pluck('pesanan_id')->filter()->unique()->values()->all();
+        $mitraId = (int) ($adopsi->pluck('mitra_id')->filter()->first() ?? 0);
+
+        $snapshot = [
+          'data_adopsi' => $adopsi->map(fn($r) => (array) $r)->all(),
+          'confirmation' => DB::table('confirmation')->where('invoice', $invoice)->get()->map(fn($r) => (array) $r)->all(),
+          'data_pohon' => $pohonIds ? DB::table('data_pohon')->whereIn('idpohon', $pohonIds)
+              ->get(['id','idpohon','adopted','mitra_id','pengasuh','nama','invoice','tgl_adopt','tgl_pesan','reserved_name','reserved_at','reserved_admin','dur','methode','proses','price','gfrom'])
+              ->map(fn($r) => (array) $r)->all() : [],
+          'mitra_hold_request' => $pohonIds ? DB::table('mitra_hold_request')->whereIn('idpohon', $pohonIds)->where('status', 'approved')->get()->map(fn($r) => (array) $r)->all() : [],
+          'mitra_pesanan' => $pesananIds ? DB::table('mitra_pesanan')->whereIn('id', $pesananIds)->get()->map(fn($r) => (array) $r)->all() : [],
+          'sertifikat_files' => DB::table('sertifikat_files')->whereIn('certnum', $adopsi->pluck('certnum')->filter()->unique()->all())->get()->map(fn($r) => (array) $r)->all(),
+        ];
+
+        DB::table('data_adopsi')->where('invoice', $invoice)->delete();
+
+        // Pohon kembali available bila tidak ada adopsi aktif lain & tidak dipegang pihak lain.
+        $dikembalikan = []; $tetap = [];
+        foreach ($pohonIds as $idp) {
+          $aktifLain = DB::table('data_adopsi')->where('idpohon', $idp)->where('tgl_exp', '>=', date('Y-m-d'))->exists();
+          $pohon = DB::table('data_pohon')->where('idpohon', $idp)->first();
+          $milikLain = $pohon && $pohon->mitra_id && $mitraId && (int) $pohon->mitra_id !== $mitraId;
+          $invLain = $pohon && trim((string) $pohon->invoice) !== '' && trim((string) $pohon->invoice) !== $invoice;
+          if (!$pohon || $aktifLain || $milikLain || $invLain) { $tetap[] = $idp; continue; }
+          DB::table('data_pohon')->where('idpohon', $idp)->update([
+            'adopted' => 'available', 'mitra_id' => null, 'pengasuh' => '0', 'nama' => '', 'invoice' => '',
+            'tgl_adopt' => '0000-00-00', 'tgl_pesan' => '0000-00-00', 'reserved_name' => null, 'reserved_at' => null,
+            'reserved_admin' => 0, 'dur' => 0, 'methode' => '-', 'proses' => 0, 'price' => '0', 'gfrom' => 0,
+          ]);
+          $dikembalikan[] = $idp;
+        }
+
+        if ($pohonIds) {
+          $hq = DB::table('mitra_hold_request')->whereIn('idpohon', $pohonIds)->where('status', 'approved');
+          if ($pesananIds) $hq->whereIn('idpesanan', $pesananIds);
+          elseif ($mitraId) $hq->where('mitra_id', $mitraId);
+          else $hq->whereRaw('1 = 0');
+          $hq->update(['status' => 'cancelled', 'updated_at' => now()]);
+        }
+
+        $pesananDihapus = [];
+        foreach ($pesananIds as $pid) {
+          if (DB::table('data_adopsi')->where('pesanan_id', $pid)->exists()) continue;
+          $ps = DB::table('mitra_pesanan')->where('id', $pid)->first();
+          if (!$ps) continue;
+          DB::table('mitra_pesanan')->where('id', $pid)->update([
+            'status' => 'dihapus',
+            'catatan' => ($ps->catatan ? $ps->catatan."\n" : '').'[Hapus invoice '.$invoice.'] '.$p->alasan,
+            'updated_at' => now(),
+          ]);
+          $pesananDihapus[] = (int) $pid;
+        }
+
+        DB::table('confirmation')->where('invoice', $invoice)->delete();
+
+        $hasil = [
+          'snapshot' => $snapshot,
+          'pohon_dikembalikan' => $dikembalikan,
+          'pohon_tidak_dikembalikan' => $tetap,
+          'pesanan_dihapus' => $pesananDihapus,
+          'adopsi_dihapus' => count($ids),
+        ];
+        DB::table('pengajuan_hapus_invoice')->where('id', $p->id)->update([
+          'status' => 'disetujui', 'diputus_oleh' => $admin->id, 'diputus_nama' => $admin->name, 'diputus_at' => now(),
+          'catatan_putusan' => $catatan ?: null, 'hasil' => json_encode($hasil, JSON_UNESCAPED_UNICODE), 'updated_at' => now(),
+        ]);
+        return $hasil;
+      });
+
+      $pemilik = $ring['mitra_nama'] ?: ($ring['confirmation']['name'] ?? '-');
+      $daftar = implode('; ', array_map(function ($a) {
+        $nama = trim((string) ($a['nama_sertifikat'] ?: $a['nama'])) ?: '-';
+        return $a['idpohon'].' ('.$nama.($a['certnum'] ? ', sert. '.$a['certnum'] : '').')';
+      }, $ring['adopsi']));
+      $ket = "Invoice {$invoice} ({$pemilik}) DIHAPUS. Diajukan oleh {$p->diajukan_nama} pada ".date('d/m/Y H:i', strtotime($p->created_at))
+        .", disetujui oleh {$admin->name}. Alasan: {$p->alasan}."
+        ." Adopsi dihapus ({$hasil['adopsi_dihapus']}): ".($daftar ?: '-')."."
+        ." Pohon kembali available: ".($hasil['pohon_dikembalikan'] ? implode(', ', $hasil['pohon_dikembalikan']) : '-')."."
+        .($hasil['pohon_tidak_dikembalikan'] ? ' Pohon tidak dikembalikan (masih ada adopsi aktif/pemilik lain): '.implode(', ', $hasil['pohon_tidak_dikembalikan']).'.' : '')
+        .($hasil['pesanan_dihapus'] ? ' Pesanan mitra ditandai dihapus: #'.implode(', #', $hasil['pesanan_dihapus']).'.' : '')
+        ." Pembayaran Rp ".number_format($ring['total'], 0, ',', '.')." dihapus dari data invoice."
+        .($catatan ? " Catatan persetujuan: {$catatan}." : '')
+        ." (pengajuan #{$p->id})";
+      $this->catatAuditRinci($request, $ket, ['pengajuan_id' => $p->id] + $hasil, $ring['mitra_id']);
+      return response()->json(['value'=>'200','pesan'=>'Pengajuan disetujui. Invoice '.$invoice.' telah dihapus.','hasil'=>[
+        'pohon_dikembalikan' => $hasil['pohon_dikembalikan'], 'pohon_tidak_dikembalikan' => $hasil['pohon_tidak_dikembalikan'],
+        'pesanan_dihapus' => $hasil['pesanan_dihapus'], 'adopsi_dihapus' => $hasil['adopsi_dihapus'],
+      ]]);
+    } catch (\Throwable $e) {
+      Log::error('putuskanhapusinvoice gagal: '.$e->getMessage());
+      return response()->json(['value'=>'500','pesan'=>'Gagal memproses pengajuan: '.$e->getMessage()], 500);
+    } finally {
+      DB::selectOne("SELECT RELEASE_LOCK('hapus_invoice')");
+    }
+  }
+
+  public function pengajuanhapuslist(Request $request){
+    if ($r = $this->cekKunciAdmin($request)) return $r;
+    $status = trim((string) $request->query('status', ''));
+    $perPage = min(100, max(10, (int) $request->query('per_page', 25)));
+    $q = DB::table('pengajuan_hapus_invoice')->orderByDesc('id');
+    if ($status === 'riwayat') $q->where('status', '<>', 'menunggu');
+    elseif ($status !== '') $q->where('status', $status);
+    $rows = $q->paginate($perPage);
+    $items = array_map(function ($r) {
+      $a = (array) $r;
+      $ring = json_decode((string) ($a['ringkasan'] ?? ''), true) ?: [];
+      $a['ringkasan'] = [
+        'mitra_nama' => $ring['mitra_nama'] ?? null,
+        'pemesan' => $ring['confirmation']['name'] ?? null,
+        'jumlah_pohon' => $ring['jumlah_pohon'] ?? 0,
+        'total' => $ring['total'] ?? 0,
+        'adopsi' => array_map(fn($x) => [
+          'idpohon' => $x['idpohon'] ?? '', 'nama' => trim((string) (($x['nama_sertifikat'] ?? '') ?: ($x['nama'] ?? ''))),
+          'certnum' => $x['certnum'] ?? null, 'price' => (int) ($x['price'] ?? 0), 'localname' => $x['localname'] ?? null,
+        ], $ring['adopsi'] ?? []),
+      ];
+      $hasil = json_decode((string) ($a['hasil'] ?? ''), true) ?: null;
+      $a['hasil'] = $hasil ? [
+        'pohon_dikembalikan' => $hasil['pohon_dikembalikan'] ?? [],
+        'pohon_tidak_dikembalikan' => $hasil['pohon_tidak_dikembalikan'] ?? [],
+        'pesanan_dihapus' => $hasil['pesanan_dihapus'] ?? [],
+        'adopsi_dihapus' => $hasil['adopsi_dihapus'] ?? 0,
+      ] : null;
+      return $a;
+    }, $rows->items());
+    return response()->json(['value'=>'200','data'=>$items,'total'=>$rows->total(),'page'=>$rows->currentPage(),'per_page'=>$perPage,
+      'menunggu'=>DB::table('pengajuan_hapus_invoice')->where('status','menunggu')->count()]);
+  }
+
   public function auditlog(Request $request){
     $k = env('ADMIN_API_KEY','');
     if ($k === '' || !hash_equals($k, (string) $request->header('X-Admin-Key',''))) {
@@ -10803,10 +12438,15 @@ public function confirmasipembayaran(Request $request){
       $query->where(function ($w) use ($q) {
         $w->where('user_name', 'like', "%{$q}%")
           ->orWhere('endpoint', 'like', "%{$q}%")
-          ->orWhere('user_id', 'like', "%{$q}%");
+          ->orWhere('user_id', 'like', "%{$q}%")
+          ->orWhere('keterangan', 'like', "%{$q}%");
       });
     }
     if ($role !== '') $query->where('role', $role);
+    // Hanya entri yang punya keterangan rinci (koreksi data, dsb.).
+    if ((string) $request->input('rinci', $request->query('rinci', '')) === '1') {
+      $query->whereNotNull('keterangan');
+    }
     $rows = $query->paginate($perPage);
     $items = array_map(function ($r) {
       $arr = (array) $r;
@@ -10825,10 +12465,24 @@ public function confirmasipembayaran(Request $request){
   public function auditlogsaya(Request $request){
     $idmember = (int) $request->input('idmember');
     if (!$idmember) return response()->json(['value'=>'400','pesan'=>'idmember wajib'], 400);
-    $rows = DB::table('audit_logs')->where('user_id', $idmember)->orderByDesc('id')->limit(100)->get();
-    $items = $rows->map(function ($r) {
+    // Aktivitas akun sendiri + catatan berketerangan yang ditujukan ke mitra
+    // akun ini (mis. koreksi data oleh admin). Detail internal tidak dikirim.
+    $mitraId = (int) (Member::where('id', $idmember)->value('mitra_id') ?? 0);
+    $rows = DB::table('audit_logs')
+      ->where(function ($w) use ($idmember, $mitraId) {
+        $w->where('user_id', $idmember);
+        if ($mitraId > 0) {
+          $w->orWhere(function ($m) use ($mitraId) {
+            $m->where('mitra_id', $mitraId)->whereNotNull('keterangan');
+          });
+        }
+      })
+      ->orderByDesc('id')->limit(100)->get();
+    $items = $rows->map(function ($r) use ($idmember) {
       $arr = (array) $r;
       $arr['aksi'] = $this->labelAksiAudit($arr['endpoint'] ?? '', $arr['method'] ?? 'POST');
+      $arr['oleh_admin'] = (int) ($arr['user_id'] ?? 0) !== $idmember;
+      unset($arr['detail'], $arr['ip']);
       return $arr;
     })->all();
     return response()->json(['value'=>'200','data'=>$items]);

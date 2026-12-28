@@ -44,6 +44,12 @@ class AuditLog
                 'endpoint' => $path,
                 'ip' => $request->ip(),
                 'status' => method_exists($response, 'getStatusCode') ? (int) $response->getStatusCode() : 200,
+                // Keterangan rinci opsional yang dititipkan controller.
+                'keterangan' => $request->attributes->get('audit_keterangan'),
+                'detail' => $request->attributes->has('audit_detail')
+                    ? json_encode($request->attributes->get('audit_detail'), JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR)
+                    : null,
+                'mitra_id' => $request->attributes->get('audit_mitra_id'),
                 'created_at' => now(),
                 'updated_at' => now(),
             ]);

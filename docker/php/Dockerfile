@@ -1,6 +1,6 @@
 # PHP-FPM untuk API Laravel Pohon Asuh (dipakai compose service "app").
 # Kode TIDAK dibake ke image — di-bind-mount dari repo (deploy = git pull).
-FROM php:8.3-fpm
+FROM php:8.1-fpm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git unzip libzip-dev libicu-dev libonig-dev \
